@@ -16,19 +16,22 @@ from agentflow.sandbox import DockerSandbox, SubprocessSandbox
 SECRET = "AGENTFLOW_TEST_SECRET"
 
 
-def _docker_daemon_reachable() -> bool:
+def _linux_containers_available() -> bool:
+    """A Windows daemon in Windows-container mode answers, but cannot run the sandbox."""
     if not sandbox_module._DOCKER_AVAILABLE:
         return False
     try:
         client = sandbox_module.docker.from_env(timeout=3)
-        client.ping()
+        os_type = client.info().get("OSType")
         client.close()
-        return True
+        return os_type == "linux"
     except Exception:  # noqa: BLE001 - any failure means "no daemon to test against"
         return False
 
 
-real_docker = pytest.mark.skipif(not _docker_daemon_reachable(), reason="no reachable Docker daemon")
+real_docker = pytest.mark.skipif(
+    not _linux_containers_available(), reason="no Docker daemon running Linux containers"
+)
 
 
 def test_the_default_cpp_image_is_a_tag_that_exists():

@@ -9,10 +9,6 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
----
-
-## [Unreleased]
-
 ### Added
 
 - **`agentflowkit` command**: `new`, `templates`, `run`, `explain`, `doctor`. Standard library
@@ -36,7 +32,10 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - **`LLM` sends `temperature` only when it is set.** The default was 0.7, which reasoning models
   refuse. Pass `temperature=0.7` to keep it.
 - OpenAI, Azure and Anthropic get the output limit as `max_completion_tokens`.
-- `openai` 1.55.3 is the oldest supported version. Older ones fail with current `httpx`.
+- **Dependency bounds** are `openai>=1.55.3,<4` and `pydantic>=2.0.0,<3`. Older `openai` versions
+  pass `proxies` to httpx, which httpx 0.28 removed, so `LLM()` failed on construction.
+- **CI tests the lowest versions.** The `test-lowest` job runs the suite on Python 3.10 with
+  `openai==1.55.3` and `pydantic==2.0`, next to the matrix that resolves the newest.
 - `import agentflow` loads the OpenAI SDK only when an `LLM` is created.
 - `agent_complete` is streamed when an agent finishes, not when its level does.
 - A resumed run reports its agents and its end to hooks.
