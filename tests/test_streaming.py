@@ -2,7 +2,11 @@
 
 from types import SimpleNamespace
 
-import httpx
+try:  # openai 3.x switched its HTTP client to httpx2; 1.x and 2.x use httpx
+    import httpx2 as httpx
+except ImportError:
+    import httpx
+
 import pytest
 from openai import APIError
 
