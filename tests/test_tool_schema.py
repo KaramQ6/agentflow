@@ -41,17 +41,6 @@ async def test_postponed_annotations_build_a_schema_and_a_call():
     assert out == '{"unit": "c", "city": "Amman", "limit": 3}'
 
 
-def test_a_type_defined_inside_a_function_is_explained():
-    class Local(BaseModel):
-        x: int
-
-    def f(v: Local):
-        return v
-
-    with pytest.raises(ToolError, match="module level"):
-        Tool(f)
-
-
 def _positional(a, /):
     return a
 

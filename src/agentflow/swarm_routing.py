@@ -4,6 +4,12 @@ The :class:`DynamicSupervisorAgent` builds on :class:`SupervisorAgent` by
 dynamically generating the ``delegate_task`` tool schema using Pydantic's
 ``create_model``, enforcing strict context isolation for workers, and
 capping delegation recursion depth to prevent infinite worker-to-worker loops.
+
+.. deprecated:: 0.8.0
+   Removed in 0.9.0. Use :class:`agentflow.SupervisorAgent`. The three features
+   that set this module apart do not work: the depth cap is always fed ``depth=0``,
+   structured upstream context crashes it, and its cost state is shared across
+   concurrent runs.
 """
 
 from __future__ import annotations
@@ -11,24 +17,24 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+import warnings
 from typing import Any
 
-from ._scope import Spend, tracking
-from .agent import (
-    DEFAULT_MAX_TOOL_ITERATIONS,
-    BaseAgent,
-    _truncate_output,
-    assistant_turn,
-    await_all,
-    trim_messages,
-)
-from .effects import EffectUncertainError
-from .exceptions import AgentError
+from .agent import DEFAULT_MAX_TOOL_ITERATIONS, MESSAGES_MAX_LENGTH, BaseAgent, _truncate_output
+from .exceptions import AgentError, EffectUncertainError
 from .llm import LLM
 from .tools import Tool
 from .types import AgentResult
 
 _log = logging.getLogger("agentflow.swarm_routing")
+
+warnings.warn(
+    "agentflow.swarm_routing is deprecated and will be removed in 0.9.0. Use "
+    "agentflow.SupervisorAgent: the depth cap of DynamicSupervisorAgent never "
+    "fires (it is always fed depth=0) and its cost state is shared across runs.",
+    DeprecationWarning,
+    stacklevel=2,
+)
 
 MAX_DELEGATION_DEPTH = 3
 
@@ -148,19 +154,15 @@ class DynamicSupervisorAgent(BaseAgent):
                 f"Available workers: {list(self._workers.keys())}"
             )
 
-        spend = Spend()
         try:
             # Strict context isolation: workers receive an empty context dict
             # so the supervisor's system prompt never leaks into worker
             # execution.
             assert self._llm is not None, "LLM must be set during execute()"
-            with tracking(spend):
-                result = await worker.execute(sub_task, {}, llm=self._llm)
+            result = await worker.execute(sub_task, {}, llm=self._llm)
         except EffectUncertainError:
             raise  # no model may decide to try again
         except Exception as e:
-            self._accumulated_tokens += spend.tokens  # a failed worker was still billed
-            self._accumulated_cost += spend.cost
             return f"Error: Worker '{worker_name}' failed — {e}"
 
         self._accumulated_tokens += result.tokens_used
@@ -242,7 +244,13 @@ class DynamicSupervisorAgent(BaseAgent):
                     },
                 )
 
-            messages.append(assistant_turn(response))
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": response.content or None,
+                    "tool_calls": tool_calls,
+                }
+            )
 
             results_map: dict[str, tuple[str, str, str]] = {}
             coros: list[tuple[str, asyncio.Task[tuple[str, str, str]]]] = []
@@ -264,7 +272,8 @@ class DynamicSupervisorAgent(BaseAgent):
                     )
                 call_order.append(call["id"])
 
-            results_map.update(await await_all(coros))
+            for cid, task_obj in coros:
+                results_map[cid] = await task_obj
 
             for call_id in call_order:
                 cid, tname, output = results_map[call_id]
@@ -276,7 +285,9 @@ class DynamicSupervisorAgent(BaseAgent):
                     {"role": "tool", "tool_call_id": cid, "content": output}
                 )
 
-            trim_messages(messages)
+            if len(messages) > MESSAGES_MAX_LENGTH:
+                overflow = len(messages) - MESSAGES_MAX_LENGTH
+                messages[2 : 2 + overflow] = []
 
         raise AgentError(
             self.name,

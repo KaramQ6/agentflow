@@ -1,19 +1,20 @@
-"""Run side-effecting tools at most once per pipeline run.
+"""Effect ledger: a ``write`` tool runs at most once per occurrence in a run.
 
-Opt-in module, best-effort and NOT covered by semver (see ``PUBLIC_API.md``).
-Import it by full path::
+Opt-in module, outside the semver contract (see ``PUBLIC_API.md``). The pipeline
+always records ``@tool(effect="write")`` calls in a per-run :class:`InMemoryLedger`,
+which covers retries inside one process. A durable ledger also covers ``resume()``
+in a new process::
 
     from agentflow import Pipeline, tool
-    from agentflow.effects import InMemoryLedger
+    from agentflow.effects import SqliteLedger
 
-    @tool(side_effect=True)
+    @tool(effect="write")
     async def charge_card(customer: str, amount: int) -> str:
         ...
 
-    pipeline = Pipeline(llm=llm, retry_failed_agents=2, effect_ledger=InMemoryLedger())
+    pipeline = Pipeline(llm=llm, retry_failed_agents=2, effect_ledger=SqliteLedger("effects.db"))
 
-A retried or resumed agent that repeats a call it already completed gets the
-stored result back instead of charging the card again. See ADR 0004.
+See ADR 0004 (as amended) and ADR 0006.
 """
 
 from __future__ import annotations
@@ -25,15 +26,24 @@ import logging
 import os
 import sqlite3
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Protocol
 
-from .exceptions import AgentError
+from .exceptions import EffectUncertainError
 from .tools import Tool
+
+__all__ = [
+    "EffectLedger",
+    "EffectRecord",
+    "EffectStatus",
+    "EffectUncertainError",
+    "InMemoryLedger",
+    "SqliteLedger",
+]
 
 _log = logging.getLogger("agentflow.effects")
 
@@ -117,9 +127,7 @@ class SqliteLedger:
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                row = conn.execute(
-                    "SELECT status, result FROM effects WHERE key = ?", (key,)
-                ).fetchone()
+                row = conn.execute("SELECT status, result FROM effects WHERE key = ?", (key,)).fetchone()
                 if row is not None and row[0] != EffectStatus.FAILED.value:
                     record: EffectRecord | None = EffectRecord(key, EffectStatus(row[0]), row[1])
                 else:
@@ -143,68 +151,76 @@ class SqliteLedger:
         )
 
 
-@dataclass(frozen=True)
+@dataclass
 class EffectScope:
-    """What makes two identical calls the same effect: one ledger, one run, one agent."""
+    """One agent conversation in one run: what makes two identical calls the same effect.
+
+    ``occurrences`` counts write calls per (tool, validated arguments) in this
+    conversation. It is part of the key, so repeating a command is a new effect
+    while a retry, which replays the conversation from the start, maps each call
+    back to the effect it already made. Write calls are serialized, so the count
+    follows the model's order.
+    """
 
     ledger: EffectLedger
     run_id: str
     agent: str
+    occurrences: dict[str, int] = field(default_factory=dict)
+    ran_unclassified: set[str] = field(default_factory=set)
+
+    def next_key(self, tool_name: str, kwargs: Mapping[str, Any]) -> str:
+        call = _canonical(tool_name, kwargs)
+        n = self.occurrences.get(call, 0)
+        self.occurrences[call] = n + 1
+        payload = json.dumps([self.run_id, self.agent, call, n], separators=(",", ":"))
+        return hashlib.sha256(payload.encode()).hexdigest()
+
+    def replay_history(self, tools: Mapping[str, Tool], trace: Iterable[Mapping[str, Any]]) -> None:
+        """Rebuild the counts from a restored conversation, so a resume continues them."""
+        for entry in trace:
+            target = tools.get(entry.get("tool", ""))
+            if target is None or target.effect != "write":
+                continue
+            try:
+                kwargs = target._validate(entry.get("arguments", "{}"))
+            except Exception:  # noqa: BLE001 - an invalid call never reached the ledger
+                continue
+            call = _canonical(target.name, kwargs)
+            self.occurrences[call] = self.occurrences.get(call, 0) + 1
 
 
-class EffectUncertainError(AgentError):
-    """A previous attempt started this effect and never finished.
-
-    The library cannot tell whether it happened, so it refuses to guess. The
-    pipeline does not retry this error.
-    """
-
-    def __init__(self, agent_name: str, tool_name: str, key: str):
-        self.tool_name = tool_name
-        self.key = key
-        super().__init__(
-            agent_name,
-            f"tool '{tool_name}' was started earlier in this run and never finished; "
-            f"the effect may or may not have happened. Check it before re-running "
-            f"(effect key {key}).",
-        )
+def _canonical(tool_name: str, kwargs: Mapping[str, Any]) -> str:
+    return json.dumps([tool_name, kwargs], sort_keys=True, default=str, separators=(",", ":"))
 
 
-def effect_key(scope: EffectScope, tool_name: str, arguments: Mapping[str, Any]) -> str:
-    payload = json.dumps(
-        [scope.run_id, scope.agent, tool_name, arguments],
-        sort_keys=True,
-        default=str,
-        separators=(",", ":"),
-    )
-    return hashlib.sha256(payload.encode()).hexdigest()
-
-
-async def run_tool_once(tool: Tool, arguments: dict[str, Any] | str, scope: EffectScope) -> str:
-    """Call ``tool``; if it has side effects, at most once per ``scope``.
+async def run_tool(target: Tool, arguments: dict[str, Any] | str, scope: EffectScope | None) -> str:
+    """Call *target*. A ``write`` tool goes through the ledger, at most once per occurrence.
 
     Raises:
         ToolError: Invalid arguments (nothing recorded) or the tool failed
             (recorded ``FAILED``, so a later attempt runs it again).
-        EffectUncertainError: An earlier attempt never finished this call, or this
-            one raised ``TimeoutError``, which says nothing about the other side.
+        EffectUncertainError: An earlier attempt started this effect and never finished,
+            or this one raised ``TimeoutError``, which says nothing about the other side.
+        Exception: Whatever the ledger raises. The tool does not run (fail closed).
     """
-    if not tool.side_effect:
-        return await tool.acall(arguments)
-    kwargs = tool._validate(arguments)
-    key = effect_key(scope, tool.name, kwargs)
+    if scope is None or target.effect != "write":
+        if scope is not None and target.effect is None:
+            scope.ran_unclassified.add(target.name)
+        return await target.acall(arguments)
+    kwargs = target._validate(arguments)
+    key = scope.next_key(target.name, kwargs)
     record = await scope.ledger.claim(key)
     if record is not None:
         if record.status is EffectStatus.DONE:
-            _log.info("tool %r replayed from effect ledger (key %s)", tool.name, key)
+            _log.info("tool %r replayed from the effect ledger (key %s)", target.name, key)
             return record.result
-        raise EffectUncertainError(scope.agent, tool.name, key)
+        raise EffectUncertainError(scope.agent, target.name, key)
     try:
-        output = await tool._invoke(kwargs)
+        output = await target._invoke(kwargs)
     except Exception as e:
         if isinstance(e.__cause__, TimeoutError | asyncio.TimeoutError):
             # The other side may have acted before we stopped waiting. Leave it PENDING.
-            raise EffectUncertainError(scope.agent, tool.name, key) from e
+            raise EffectUncertainError(scope.agent, target.name, key) from e
         await scope.ledger.settle(key, EffectStatus.FAILED, str(e))
         raise
     # CancelledError is not an Exception: the record stays PENDING on purpose.
@@ -220,10 +236,10 @@ def current_effects() -> EffectScope | None:
 
 
 @contextmanager
-def using_effects(scope: EffectScope | None) -> Iterator[None]:
+def using_effects(scope: EffectScope | None) -> Iterator[EffectScope | None]:
     """Route every tool call made inside this block, in this task and its children."""
     token = _current.set(scope)
     try:
-        yield
+        yield scope
     finally:
         _current.reset(token)

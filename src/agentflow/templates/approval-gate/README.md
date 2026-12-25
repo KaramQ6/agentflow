@@ -18,7 +18,7 @@ python approve.py SESSION yes
 ## Change it
 
 - Choose what needs approval: `ApprovalPolicy` in `app.py` takes tool names or a function.
-- Call your payment API: the marked line in `tools.py`. Keep `side_effect=True`; it is what
+- Call your payment API: the marked line in `tools.py`. Keep `effect="write"`; it is what
   stops a retry from refunding twice.
 - Several servers: replace `FileMemory` with `RedisContext` from `agentflow.memory`.
 

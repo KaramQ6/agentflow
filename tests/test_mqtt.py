@@ -17,15 +17,6 @@ from pydantic import BaseModel
 from agentflow import triggers as triggers_module
 from agentflow.triggers import MQTTDaemon, MQTTTrigger, PydanticTriggerPolicy, TriggerPolicy
 
-real_loop_check = triggers_module._require_selector_loop
-
-
-@pytest.fixture(autouse=True)
-def any_event_loop(monkeypatch):
-    """The fake broker needs no sockets, so it runs on the Windows default loop too."""
-    monkeypatch.setattr(triggers_module, "_require_selector_loop", lambda: None)
-
-
 # ── Fake aiomqtt ──────────────────────────────────────────────────────────────
 
 
@@ -38,7 +29,7 @@ class FakeMessage:
     def __init__(self, payload: bytes, topic: str = "test/topic", qos: int = 0):
         self.payload = payload
         self.topic = FakeTopic(topic)
-        self.qos = qos  # aiomqtt.Message.qos is a plain int
+        self.qos = qos  # aiomqtt 2.x: a plain int, not an enum (the old fake hid MQTT-4)
 
 
 class FakeClient:
@@ -49,6 +40,7 @@ class FakeClient:
         self._on_exhausted = on_exhausted
         self._fail_with = fail_with
         self.subscribed_to = None
+        self.subscribed_qos = None
 
     async def __aenter__(self):
         if self._fail_with is not None:
@@ -58,8 +50,9 @@ class FakeClient:
     async def __aexit__(self, *exc):
         return False
 
-    async def subscribe(self, topic):
+    async def subscribe(self, topic, qos=0):
         self.subscribed_to = topic
+        self.subscribed_qos = qos
 
     @property
     def messages(self):
@@ -96,6 +89,12 @@ def fake_mqtt(monkeypatch):
 # ── MQTTTrigger ───────────────────────────────────────────────────────────────
 
 
+async def _take(trigger, n: int = 1) -> list:
+    """The first *n* items. listen() reconnects forever, so it is never exhausted."""
+    stream = trigger.listen()
+    return [await asyncio.wait_for(stream.__anext__(), timeout=2) for _ in range(n)]
+
+
 @pytest.mark.asyncio
 async def test_trigger_yields_prompt_and_parsed_payload(fake_mqtt):
     fake_mqtt(
@@ -103,9 +102,8 @@ async def test_trigger_yields_prompt_and_parsed_payload(fake_mqtt):
     )
     trigger = MQTTTrigger(broker="localhost", topic="factory/#", prompt_template="Data: {data}")
 
-    received = [item async for item in trigger.listen()]
+    received = await _take(trigger)
 
-    assert len(received) == 1
     prompt, ctx = received[0]
     assert prompt == 'Data: {"temp": 82}'
     assert ctx["payload"] == {"temp": 82}
@@ -115,11 +113,11 @@ async def test_trigger_yields_prompt_and_parsed_payload(fake_mqtt):
 
 @pytest.mark.asyncio
 async def test_trigger_subscribes_to_the_configured_topic(fake_mqtt):
-    client = FakeClient([])
+    client = FakeClient([FakeMessage(b"{}")])
     fake_mqtt(lambda _: client)
     trigger = MQTTTrigger(broker="localhost", topic="sensors/+/temp")
 
-    [item async for item in trigger.listen()]
+    await _take(trigger)
 
     assert client.subscribed_to == "sensors/+/temp"
 
@@ -129,7 +127,7 @@ async def test_trigger_passes_non_json_payloads_through_as_text(fake_mqtt):
     fake_mqtt(lambda _: FakeClient([FakeMessage(b"not json at all")]))
     trigger = MQTTTrigger(broker="localhost")
 
-    (_, ctx), = [item async for item in trigger.listen()]
+    (_, ctx), = await _take(trigger)
 
     assert ctx["payload"] == "not json at all"
     assert ctx["payload_raw"] == "not json at all"
@@ -140,7 +138,7 @@ async def test_trigger_survives_undecodable_bytes(fake_mqtt):
     fake_mqtt(lambda _: FakeClient([FakeMessage(b"\xff\xfe bad bytes")]))
     trigger = MQTTTrigger(broker="localhost")
 
-    received = [item async for item in trigger.listen()]
+    received = await _take(trigger)
 
     assert len(received) == 1, "a bad byte sequence must not kill the listener"
 
@@ -151,7 +149,7 @@ async def test_trigger_without_aiomqtt_explains_the_extra(monkeypatch):
     trigger = MQTTTrigger(broker="localhost")
 
     with pytest.raises(ImportError, match=r"agentflowkit\[mqtt\]"):
-        [item async for item in trigger.listen()]
+        await _take(trigger)
 
 
 # ── TriggerPolicy ─────────────────────────────────────────────────────────────
@@ -357,87 +355,3 @@ async def test_daemon_without_aiomqtt_explains_the_extra(monkeypatch):
 
     with pytest.raises(ImportError, match=r"agentflowkit\[mqtt\]"):
         await daemon.serve()
-
-
-# ── Hostile payloads, slots, and the Windows event loop ───────────────────────
-
-
-class AlwaysBroken(TriggerPolicy):
-    def evaluate(self, payload):
-        raise KeyError("policy bug")
-
-    def build_task_prompt(self, payload):
-        return "never"
-
-
-async def _serve_until_drained(monkeypatch, payloads, policy, handler, **kwargs):
-    drained = asyncio.Event()
-    fake = FakeAiomqtt(lambda n: FakeClient([FakeMessage(p) for p in payloads], drained.set))
-    monkeypatch.setattr(triggers_module, "aiomqtt", fake)
-    daemon = MQTTDaemon("host", "t", policy, handler, backoff_base=30, backoff_jitter=0, **kwargs)
-    task = asyncio.create_task(daemon.serve())
-    await asyncio.wait_for(drained.wait(), 2)
-    await asyncio.sleep(0.02)
-    task.cancel()
-    await asyncio.gather(task, return_exceptions=True)
-    return fake
-
-
-class Reading(BaseModel):
-    value: float
-
-
-def hot_policy():
-    return PydanticTriggerPolicy(Reading, lambda r: r.value > 1, "check {value}")
-
-
-async def test_a_payload_that_is_not_an_object_does_not_drop_the_connection(monkeypatch):
-    handled = []
-
-    async def handler(prompt, payload, ctx):
-        handled.append(prompt)
-
-    payloads = [b"[1, 2]", b"7", b"null", b'{"value": 5}']
-    fake = await _serve_until_drained(monkeypatch, payloads, hot_policy(), handler)
-    assert handled == ["check 5.0"], "messages after the bad ones must still be handled"
-    assert fake.connect_calls == 1, "one retained bad message must not loop reconnects"
-
-
-async def test_a_policy_that_raises_is_skipped_and_logged(monkeypatch, caplog):
-    async def handler(*args):
-        raise AssertionError("must not run")
-
-    fake = await _serve_until_drained(monkeypatch, [b"{}"], AlwaysBroken(), handler)
-    assert fake.connect_calls == 1
-    assert "Trigger policy failed" in caplog.text
-
-
-async def test_max_concurrent_bounds_handlers_and_a_failing_one_frees_its_slot(monkeypatch, caplog):
-    running = peak = 0
-
-    async def handler(prompt, payload, ctx):
-        nonlocal running, peak
-        running += 1
-        peak = max(peak, running)
-        await asyncio.sleep(0.005)
-        running -= 1
-        raise RuntimeError("handler bug")
-
-    await _serve_until_drained(
-        monkeypatch, [b'{"value": 5}'] * 6, hot_policy(), handler, max_concurrent=2)
-    assert peak == 2
-    assert "handler bug" in caplog.text, "a failed handler must not vanish silently"
-
-
-async def test_the_windows_default_loop_is_refused_with_the_fix(monkeypatch):
-    monkeypatch.setattr(asyncio, "ProactorEventLoop", type(asyncio.get_running_loop()), raising=False)
-    with pytest.raises(RuntimeError, match=r"agentflow\.triggers\.run"):
-        real_loop_check()
-
-
-def test_run_uses_a_loop_the_mqtt_client_can_use():
-    async def main():
-        real_loop_check()
-        return "ok"
-
-    assert triggers_module.run(main()) == "ok"

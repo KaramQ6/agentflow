@@ -34,3 +34,6 @@ run_nova_bridge.py
 /docs/superpowers/
 # Multi-agent orchestration workspace — untracked local state, never a package file
 .bridgespace/
+
+# mkdocs build output
+site/

@@ -1,6 +1,6 @@
 # 0004 - Side-effecting tools run at most once per run, through an effect ledger
 
-Date: 2026-11-11 · Status: accepted
+Date: 2026-11-11 · Status: accepted with amendments (2026-11-12)
 
 ## Context
 
@@ -64,3 +64,26 @@ No new runtime dependency.
 - Compensation (undoing an effect after a later failure) is out of scope. It
   needs per-tool undo semantics and is a separate decision.
 - `Swarm` and `swarm_routing` call `Tool.acall` directly and are not covered.
+
+## Amendments (2026-11-12)
+
+Adopted for 0.8.0 with three changes, from the experiments that ran alongside it
+(`agentflow-lab`, EXP-B B1 on real ROS 2 with a real model):
+
+1. **The key includes the occurrence number.** With `(run_id, agent, tool, args)` alone, the
+   second identical command in a run replays the first one's result and does not act: a
+   real model sent the same `move` twice in 3 of 10 runs, and both were meant. The key is
+   `sha256([run_id, agent, canonical(tool, validated_args), n])`, where `n` counts earlier
+   calls with the same tool and validated arguments in the agent's current conversation.
+   A retry starts a new conversation, so its first call is `n=0` again and replays; a
+   resume continues the saved conversation, so the count continues (it is rebuilt from the
+   trace). Write calls run one at a time, so the count follows the model's order.
+2. **The flag is `effect="write"`** from ADR 0006, not `side_effect=True`.
+3. **The ledger is always on for write tools.** Without `effect_ledger=`, each run gets its
+   own `InMemoryLedger`, which covers retries in one process and is freed with the run. A
+   durable ledger is needed for `resume()` in a new process; a pipeline with a memory
+   backend and write tools but no durable ledger warns once.
+
+`EffectUncertainError` is exported from `agentflow` (it is raised out of `Pipeline.run`).
+The ledger classes stay in the opt-in module `agentflow.effects`. Using the same claim for
+HITL `resume()` (HITL-2, HITL-3) is the next step of 0.8.0.

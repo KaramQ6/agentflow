@@ -116,8 +116,8 @@ the [provider guide](https://github.com/KaramQ6/agentflow/blob/main/docs/provide
   inputs are ready, which made random 12-agent graphs a further 1.3x faster (median).
 - **Keeps to a budget.** Each call reserves the most it could cost before it is sent. If that
   does not fit, the run stops and you keep the results that were already paid for.
-- **Does not repeat side effects.** With a ledger, a retried agent does not charge a card
-  twice. In 1,000 runs with injected faults: 336 duplicate charges without it, 0 with it.
+- **Does not repeat side effects.** Mark a tool `effect="write"`, and an agent that is retried
+  or resumed gets the stored result instead of charging the card twice.
 - **Waits for people.** A tool call that needs approval pauses the run. You can resume it
   later, from another process if the state is in Redis or a file.
 - **Returns typed data.** Give an agent a Pydantic model. A reply that does not validate goes

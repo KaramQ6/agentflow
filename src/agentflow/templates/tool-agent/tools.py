@@ -9,7 +9,7 @@ from agentflow import tool
 STOCK = {"LMP-01": 140, "LMP-02": 12, "CHR-07": 0}
 
 
-@tool
+@tool(effect="read")
 def stock_level(sku: Annotated[str, Field(description="Product code, such as LMP-01")]) -> int:
     """How many units of a product are in the warehouse."""
     if sku not in STOCK:

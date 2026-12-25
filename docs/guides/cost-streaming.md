@@ -70,6 +70,10 @@ for name, agent_result in result.results.items():
 - The limit is as good as the price. Charges the table does not know, such as higher rates for
   long prompts, are listed under [Prices](../providers.md#prices).
 - A reply that reports no usage is charged at the full reserved amount.
+- The stop is final for the run: an agent that catches the error cannot keep spending. The
+  total includes attempts whose result was discarded, such as a failed attempt.
+
+See [ADR 0005](../adr/0005-hard-budget-by-reservation.md).
 
 ## Token streaming
 
