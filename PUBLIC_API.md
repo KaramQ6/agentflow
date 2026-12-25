@@ -37,15 +37,27 @@ Covered semantics (not just names):
   a sibling paused for HITL approval (the pause is not persisted).
 - Failure cancels the rest of the level; a `PauseExecution` does not
   (see [ADR 0001](docs/adr/0001-fail-fast-dag-levels.md)).
-- `BudgetExceededError.partial_result` carries the completed levels.
+- `Pipeline(schedule="level")` is the default. `"eager"` returns the same results in the same
+  order; its conditions see only declared dependencies
+  (see [ADR 0005](docs/adr/0005-eager-scheduling-is-opt-in.md)).
+- Every tool call that needs approval gets its own decision; `resume()` can return `"paused"`
+  again.
+- `LLM` sends `temperature` only when it is set. `LLMError.retryable` says whether trying again
+  can help.
+- `BudgetExceededError.partial_result` carries the agents that completed. A call whose worst case
+  does not fit the budget is not sent.
 - `output_schema` puts the schema in the prompt and repairs an invalid reply
   `output_retries` times before raising
   (see [ADR 0002](docs/adr/0002-structured-output-via-prompt-and-repair.md)).
 - An unpriced model costs `0.0` and is reported in
-  `PipelineResult.unpriced_models`; it never raises
-  (see [ADR 0003](docs/adr/0003-unpriced-models-report-zero-loudly.md)).
+  `PipelineResult.unpriced_models`. It raises only when the pipeline has a
+  `budget_usd` (see [ADR 0003](docs/adr/0003-unpriced-models-report-zero-loudly.md)).
 - `LLM.generate(**extra)` forwards unknown keywords to the provider unchanged,
   and they participate in the cache key.
+- `tool(side_effect=False)` and `Pipeline(effect_ledger=None)` default to 0.7.1
+  behaviour. With a ledger, a side-effecting call that already completed in the
+  run is replayed, not repeated, and `EffectUncertainError` is never retried
+  (see [ADR 0004](docs/adr/0004-effect-ledger-for-side-effecting-tools.md)).
 - `depends_on` accepts forward references; unknown names raise when the graph
   is resolved, not when `add()` is called.
 
@@ -66,7 +78,15 @@ Importable by full path, excluded from the stability contract:
 - `agentflow.swarm_routing` — `DynamicSupervisorAgent`, a supervisor with
   Pydantic-generated delegation schemas, strict worker context isolation and
   depth-capped delegation
-- `agentflow.contrib.*` — third-party bridges (e.g. `contrib.otel.OTelHooks`)
+- `agentflow.effects`: effect ledgers (`InMemoryLedger`, `SqliteLedger`,
+  `EffectUncertainError`) that make `@tool(side_effect=True)` calls run at
+  most once per run (see [ADR 0004](docs/adr/0004-effect-ledger-for-side-effecting-tools.md))
+- `agentflow.testing`: `FakeLLM`, `tool_call`, `tool_calls`
+- `agentflow.toolkit`: `calculator`, `current_time`, `http_get`, `file_tools`
+- `agentflow.contrib.*` — third-party bridges (`contrib.otel.OTelHooks`,
+  `contrib.mcp.mcp_tools`)
+- The `agentflowkit` command: its names, options and exit codes, and the content of the
+  project templates
 
 ## Current deprecations
 

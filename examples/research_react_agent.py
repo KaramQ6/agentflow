@@ -120,13 +120,13 @@ async def main(topic: str) -> None:
             for call in trace:
                 args_preview = str(call["arguments"])[:120]
                 result_preview = str(call["result"])[:200]
-                print(f"  ▶ {call['tool']}({args_preview})")
+                print(f"  > {call['tool']}({args_preview})")
                 print(f"    ← {result_preview}")
 
         # Structured output
         if "validated_output" in agent_result.metadata:
             rec = ResearchSummary(**agent_result.metadata["validated_output"])
-            print(f"\n{'─' * 60}")
+            print(f"\n{'-' * 60}")
             print("RESEARCH SUMMARY")
             print(f"  Topic:      {rec.topic}")
             print(f"  Confidence: {rec.confidence.upper()}")

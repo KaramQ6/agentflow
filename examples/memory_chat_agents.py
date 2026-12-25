@@ -83,9 +83,9 @@ async def writer(task: str, context: dict) -> str:
 # key "researcher" → session "demo-session" automatically.
 async def phase_one(topic: str) -> dict:
     """Run the Researcher and persist findings to shared memory."""
-    print(f"\n{'─' * 60}")
-    print("PHASE 1 — Researcher gathers information")
-    print(f"{'─' * 60}")
+    print(f"\n{'-' * 60}")
+    print("PHASE 1 - Researcher gathers information")
+    print(f"{'-' * 60}")
 
     # The memory and session_id are attached to the pipeline. Every agent
     # in the pipeline gets its session set before execution, so the
@@ -114,9 +114,9 @@ async def phase_one(topic: str) -> dict:
 # Researcher's saved output from Phase 1.
 async def phase_two(topic: str) -> None:
     """Run the Writer, which recalls Researcher data from shared memory."""
-    print(f"\n{'─' * 60}")
-    print("PHASE 2 — Writer recalls research from memory")
-    print(f"{'─' * 60}")
+    print(f"\n{'-' * 60}")
+    print("PHASE 2 - Writer recalls research from memory")
+    print(f"{'-' * 60}")
 
     # Same memory instance and session_id — the bridge between phases.
     pipe = Pipeline(
@@ -152,12 +152,12 @@ async def main() -> None:
     memory_state = await phase_one(topic)
 
     # Inspect the memory store to prove the Researcher's data is there.
-    print(f"\n{'─' * 60}")
+    print(f"\n{'-' * 60}")
     print("MEMORY INSPECTION (after Phase 1)")
-    print(f"{'─' * 60}")
+    print(f"{'-' * 60}")
     for key, value in memory_state.items():
         preview = value[:120].replace("\n", " ")
-        print(f"  Key: '{key}' → {preview}...")
+        print(f"  Key: '{key}' -> {preview}...")
     print(f"  Total keys stored: {len(memory_state)}")
 
     # Phase 2: Writer runs and recalls from memory.

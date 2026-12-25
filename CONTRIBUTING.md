@@ -22,16 +22,31 @@ All tests should pass before you start making changes.
 
 ```
 src/agentflow/
-├── agent.py          # @Agent decorator + BaseAgent ABC
+├── _frontier.py      # Which agents may start next (pure, no I/O)
+├── _scope.py         # Per-run spend and budget reservations
+├── agent.py          # @Agent decorator, BaseAgent, the tool loop
 ├── cache.py          # ResponseCache, InMemoryCache, RedisCache
 ├── events.py         # EventEmitter for streaming
 ├── exceptions.py     # Exception hierarchy
-├── llm.py            # LLM provider abstraction
+├── hitl.py           # ApprovalPolicy, PauseExecution
+├── llm.py            # The only module that talks to a provider
 ├── logging.py        # PipelineLogger (structured JSON)
 ├── pipeline.py       # Pipeline DAG orchestration (core)
 ├── rate_limiter.py   # RateLimiter (RPM + concurrency)
-└── types.py          # Pydantic data models
+├── tools.py          # @tool, schemas from type hints
+├── types.py          # Pydantic data models
+│                     # Opt-in, not exported from the package root:
+├── cli.py            # The agentflowkit command
+├── contrib/          # otel, mcp
+├── effects.py        # Effect ledgers
+├── testing.py        # FakeLLM
+├── toolkit.py        # Built-in tools
+├── triggers.py       # MQTT
+└── templates/        # Data files copied by `agentflowkit new`
 ```
+
+Changing something in `__all__`? Read [PUBLIC_API.md](PUBLIC_API.md) first. Hard to reverse?
+Write an ADR in `docs/adr/`.
 
 ## Code Style
 
@@ -56,6 +71,13 @@ All code must:
 2. Implement `async get(key)` and `async set(key, value, ttl)`
 3. Add to `__all__` in `__init__.py`
 4. Write tests in `tests/test_cache.py`
+
+### New project template
+
+1. Add `src/agentflow/templates/<name>/` with `app.py`, `demo.py`, `README.md` and
+   `tests/test_app.py`. Files shared by all templates are in `_common/`.
+2. Add a line to `TEMPLATES` in `cli.py`, to the README and to `docs/guides/cli.md`.
+3. `tests/test_cli.py` then creates the project and runs its demo and tests without a network.
 
 ### New exception type
 
@@ -96,4 +118,10 @@ refactor: extract _resolve_levels from _resolve_order
 pytest tests/ -v --cov=agentflow --cov-report=term-missing
 ```
 
-Coverage should remain ≥ 80%.
+Coverage must stay at 90% or more; the run fails below that.
+
+## Releasing
+
+1. Set `version` in `pyproject.toml` and move `[Unreleased]` in `CHANGELOG.md` under it.
+2. `python -m build`, then `python scripts/check_sdist.py` and `python scripts/check_wheel.py`.
+3. Push a tag `vX.Y.Z`. The publish workflow refuses a tag that does not match the version.

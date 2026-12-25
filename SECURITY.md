@@ -4,9 +4,9 @@
 
 | Version | Supported |
 |---|---|
-| 0.7.x | :white_check_mark: |
-| 0.6.x | ✅ |
-| < 0.6 | ❌ — upgrade; 0.5.0's only wheel was a Windows/cp311 binary |
+| 0.8.x | ✅ |
+| 0.7.x | ✅ |
+| < 0.7 | ❌ — upgrade; 0.5.0's only wheel was a Windows/cp311 binary |
 
 ## Reporting a vulnerability
 
@@ -27,5 +27,11 @@ few days. Coordinated disclosure after a fix is released is appreciated.
   the tools you give them with arguments chosen by the model. Gate anything
   irreversible behind `ApprovalPolicy` (human-in-the-loop) and validate tool
   arguments at the tool boundary.
+- **`agentflow.toolkit` limits where tools can reach, not what they return.** `http_get` refuses
+  private addresses and `file_tools` stays in one folder, but the text they return is untrusted.
+  Set `allow_hosts`, or an injected instruction can send data out inside a URL.
+- **`agentflowkit run` and `explain` import the module you name**, which executes it.
+- **Paused runs** are stored as you configure them, unencrypted, with the whole conversation.
+  Whoever can edit the store can change what gets approved.
 - **Secrets**: agentflow never logs API keys; structured logs include prompts
   and outputs — scrub upstream if your prompts contain sensitive data.

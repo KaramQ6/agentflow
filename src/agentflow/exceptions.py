@@ -13,7 +13,16 @@ class AgentFlowError(Exception):
 
 
 class LLMError(AgentFlowError):
-    """Raised when an LLM call fails."""
+    """Raised when an LLM call fails.
+
+    Attributes:
+        retryable: ``False`` when repeating the same request cannot help, such as an
+            invalid API key or a rejected parameter.
+    """
+
+    def __init__(self, message: str = "", *, retryable: bool = True):
+        self.retryable = retryable
+        super().__init__(message)
 
 
 class AgentError(AgentFlowError):
@@ -55,9 +64,9 @@ class PipelineError(AgentFlowError):
 class BudgetExceededError(PipelineError):
     """Raised when a pipeline run's accumulated cost exceeds ``budget_usd``.
 
-    The budget is checked after each DAG level completes (an in-flight LLM
-    call cannot be aborted), so the final cost may overshoot by at most one
-    level's spend.
+    Each LLM call reserves its worst-case cost before it is sent, so a call that
+    could cross the ceiling is refused instead of billed. Agents that report their
+    own cost without going through ``LLM`` are checked after each DAG level.
 
     Attributes:
         partial_result: The ``PipelineResult`` for the levels that did

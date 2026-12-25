@@ -13,7 +13,16 @@ import logging
 import time
 from typing import Any
 
-from .agent import DEFAULT_MAX_TOOL_ITERATIONS, MESSAGES_MAX_LENGTH, BaseAgent, _truncate_output
+from ._scope import Spend, tracking
+from .agent import (
+    DEFAULT_MAX_TOOL_ITERATIONS,
+    BaseAgent,
+    _truncate_output,
+    assistant_turn,
+    await_all,
+    trim_messages,
+)
+from .effects import EffectUncertainError
 from .exceptions import AgentError
 from .llm import LLM
 from .tools import Tool
@@ -139,13 +148,19 @@ class DynamicSupervisorAgent(BaseAgent):
                 f"Available workers: {list(self._workers.keys())}"
             )
 
+        spend = Spend()
         try:
             # Strict context isolation: workers receive an empty context dict
             # so the supervisor's system prompt never leaks into worker
             # execution.
             assert self._llm is not None, "LLM must be set during execute()"
-            result = await worker.execute(sub_task, {}, llm=self._llm)
+            with tracking(spend):
+                result = await worker.execute(sub_task, {}, llm=self._llm)
+        except EffectUncertainError:
+            raise  # no model may decide to try again
         except Exception as e:
+            self._accumulated_tokens += spend.tokens  # a failed worker was still billed
+            self._accumulated_cost += spend.cost
             return f"Error: Worker '{worker_name}' failed — {e}"
 
         self._accumulated_tokens += result.tokens_used
@@ -227,13 +242,7 @@ class DynamicSupervisorAgent(BaseAgent):
                     },
                 )
 
-            messages.append(
-                {
-                    "role": "assistant",
-                    "content": response.content or None,
-                    "tool_calls": tool_calls,
-                }
-            )
+            messages.append(assistant_turn(response))
 
             results_map: dict[str, tuple[str, str, str]] = {}
             coros: list[tuple[str, asyncio.Task[tuple[str, str, str]]]] = []
@@ -255,8 +264,7 @@ class DynamicSupervisorAgent(BaseAgent):
                     )
                 call_order.append(call["id"])
 
-            for cid, task_obj in coros:
-                results_map[cid] = await task_obj
+            results_map.update(await await_all(coros))
 
             for call_id in call_order:
                 cid, tname, output = results_map[call_id]
@@ -268,9 +276,7 @@ class DynamicSupervisorAgent(BaseAgent):
                     {"role": "tool", "tool_call_id": cid, "content": output}
                 )
 
-            if len(messages) > MESSAGES_MAX_LENGTH:
-                overflow = len(messages) - MESSAGES_MAX_LENGTH
-                messages[2 : 2 + overflow] = []
+            trim_messages(messages)
 
         raise AgentError(
             self.name,
@@ -292,6 +298,8 @@ class DynamicSupervisorAgent(BaseAgent):
                 "DynamicSupervisor %s delegating to tool: %s", self.name, name,
             )
         except Exception as e:
+            if isinstance(e.__cause__, EffectUncertainError):
+                raise e.__cause__ from None
             output = f"Error: {e}"
             _log.error(
                 "Delegation error in DynamicSupervisor %s: %s — %s",

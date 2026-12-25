@@ -44,9 +44,10 @@ register_price("my-finetuned-model", prompt_per_1m=0.50, completion_per_1m=1.50)
 
 ## Budgets
 
-`budget_usd` is a hard ceiling on a single run, checked after each DAG level.
-The error carries the work that already completed, so tripping the ceiling does
-not throw away what you paid for:
+`budget_usd` is a hard ceiling on a single run. Before each LLM call agentflow reserves the most
+that call could cost: the whole prompt plus `max_tokens` of output. If that does not fit beside
+what is spent and what other running calls have reserved, the call is not sent. The error carries
+the work that already completed, so you keep what you paid for:
 
 ```python
 from agentflow import BudgetExceededError
@@ -62,8 +63,13 @@ for name, agent_result in result.results.items():
     print(name, agent_result.cost)
 ```
 
-An in-flight LLM call cannot be aborted, so a run may overshoot the ceiling by
-at most one level's spend.
+- The run usually stops a little under the ceiling, because it reserves the worst case. A lower
+  `max_tokens` lets it get closer.
+- The model needs a price, or the run is refused. For a local model,
+  `register_price("llama3.2", 0, 0)`.
+- The limit is as good as the price. Charges the table does not know, such as higher rates for
+  long prompts, are listed under [Prices](../providers.md#prices).
+- A reply that reports no usage is charged at the full reserved amount.
 
 ## Token streaming
 

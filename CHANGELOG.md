@@ -9,8 +9,64 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+
+- **`agentflowkit` command**: `new`, `templates`, `run`, `explain`, `doctor`. Standard library
+  only. `run` has separate exit codes for failure, a pause and a budget stop.
+- **Six project templates**: `quickstart`, `tool-agent`, `research-brief`, `approval-gate`,
+  `doc-extract`, `iot-monitor`. Each has a demo and tests that run offline.
+- **`agentflow.testing.FakeLLM`** (opt-in): scripted replies, with real budgets and accounting.
+- **`agentflow.toolkit`** (opt-in): `calculator`, `current_time`, `http_get`, `file_tools`.
+- **`agentflow.contrib.mcp.mcp_tools`** (opt-in, `mcp` extra): tools from MCP servers.
+- **`Pipeline(schedule="eager")`** starts each agent when its own dependencies are done (ADR 0005).
+- `LLM(client=...)` accepts a ready OpenAI client, for Azure, proxies and custom headers.
+- `LLMError.retryable`, `LLMResponse.reasoning_content`, `MQTTDaemon(max_concurrent=)` and
+  `agentflow.triggers.run()`.
+- `pipeline_complete` events carry the full `output`. `pipeline_error` after a budget stop
+  carries `budget_usd`, `spent_usd` and `partial_result`.
+- Prices for current OpenAI, Anthropic, Gemini, Groq and DeepSeek models.
+- `benchmarks/overhead.py` and `scripts/check_wheel.py`.
+- **Side-effecting tools run at most once per run.** Mark a tool with
+  `@tool(side_effect=True)` and pass `Pipeline(effect_ledger=InMemoryLedger())` (or
+  `SqliteLedger(path)` to survive restarts). A retried or resumed agent that repeats a
+  completed call gets the stored result instead of repeating the effect. A call that
+  started and never finished raises `EffectUncertainError`, which the pipeline does not
+  retry. New opt-in module `agentflow.effects`; no new dependency. See ADR 0004.
+- `benchmarks/effect_faults.py`: seeded fault-injection benchmark. 1000 trials, seed 0:
+  336 duplicated charges without a ledger, 0 with one.
+
+### Security
+
+- **Approving one tool call no longer approves the ones after it.** Each guarded call now needs
+  its own decision; `resume(approved=True)` used to run every pending one.
+- **Workers of a supervisor cannot bypass the approval policy.** Such a call is now refused.
+- Two `resume()` calls for one session on the same pipeline no longer both run the tool.
+
 ### Fixed
 
+- **Reasoning models work.** OpenAI, Azure and Anthropic get `max_completion_tokens`, and
+  `temperature` is sent only when set.
+- **Gemini and DeepSeek tool calls** keep the thought signature and `reasoning_content`.
+- Requests are no longer retried by both the SDK and agentflow. Permanent errors are not retried.
+- A call waiting to retry gives up its rate limiter slot. `Retry-After` is capped at 60 seconds.
+- A budget with parallel calls could wait forever after rounding errors.
+- `LLM.astream()` counts against the budget.
+- Long tool conversations are shortened by whole turns, so no tool result loses its request.
+- When an agent times out, its running tools are cancelled.
+- A side-effecting tool that raises `TimeoutError` counts as uncertain and is not repeated.
+- Replies with missing ids, usage, model or choices no longer crash the run.
+- Two agents that pause in the same level both keep their place.
+- MQTT works with current `aiomqtt`, and names the fix when started on a Windows event loop that
+  cannot work. A message that is not a JSON object no longer drops the connection.
+- Tools work with `from __future__ import annotations`, and can return Pydantic models.
+- `Pipeline.serve()` takes no more messages than it has free slots.
+- Agent memory stores the validated reply, not the rejected one before it.
+- An unfinished side effect inside a supervisor's worker stops the run. The supervisor used to
+  see it as an ordinary error and could delegate the work again.
+- When a provider answers with a model name that has no price, the requested model's price is used,
+  so the budget still holds.
+- `RateLimiter` rejects limits below 1 instead of waiting forever.
+- Examples print correctly when their output is piped on Windows.
 - **A run's total now includes every billed call.** An attempt that failed and was retried,
   timed out, or was cancelled by a failing sibling used to vanish from
   `PipelineResult.total_cost` and `total_tokens`, and from the budget check (COST-1). The
@@ -19,6 +75,16 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Changed
 
+- **`LLM(temperature=)` defaults to unset** (was 0.7). Pass 0.7 for the old behaviour. Cache keys
+  change with it.
+- **A pipeline with `budget_usd` refuses a model without a price.** Register one;
+  `register_price(name, 0, 0)` for local models (ADR 0003).
+- **Budgets are enforced before each call**, not after each level.
+- The minimum `openai` version is 1.55.3. Older ones fail to start with current `httpx`.
+- `import agentflow` no longer loads the OpenAI SDK; the first `LLM` does.
+- `run()` lists `results` by level, then in `add()` order. When the last level has several
+  agents, `output` comes from the one added last.
+- Runs paused by 0.7 can be resumed. Runs paused by this version cannot be resumed by 0.7.
 - **`run_id` is 32 hex characters** (was 8). Eight collide at about 65k runs, and run-keyed
   ledgers are coming in 0.8.0. Code that parses or truncates run ids should not assume a length.
 
