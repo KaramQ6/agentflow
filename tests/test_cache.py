@@ -106,7 +106,7 @@ async def test_llm_cache_hit_skips_api_call():
 
     cache = InMemoryCache()
     messages = [{"role": "user", "content": "what is 2+2"}]
-    key = ResponseCache.make_key(messages, "gpt-4o-mini", temperature=0.7, max_tokens=4096)
+    key = ResponseCache.make_key(messages, "gpt-4o-mini", temperature=None, max_tokens=4096)
     await cache.set(key, {"content": "4", "tokens": 5, "duration": 0.1, "model": "gpt-4o-mini"})
 
     llm = LLM(model="gpt-4o-mini", api_key="fake", cache=cache)

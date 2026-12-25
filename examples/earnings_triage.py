@@ -144,14 +144,14 @@ def build_pipeline(llm: LLM) -> Pipeline:
 
 
 async def run_once(pipe: Pipeline, task: str, label: str) -> None:
-    print(f"\n━━━ {label} ━━━")
+    print(f"\n=== {label} ===")
     async for event in pipe.stream(task):
         match event.type:
             case "agent_start":
-                print(f"  ▶ {event.agent}  (level {event.data['level']})")
+                print(f"  > {event.agent}  (level {event.data['level']})")
             case "agent_complete":
                 cached = " [cache hit]" if event.data["cached"] else ""
-                print(f"  ✓ {event.agent}  {event.data['tokens']} tok{cached}")
+                print(f"  ok {event.agent}  {event.data['tokens']} tok{cached}")
             case "pipeline_complete":
                 d = event.data
                 print(
@@ -161,7 +161,7 @@ async def run_once(pipe: Pipeline, task: str, label: str) -> None:
                 )
                 print(f"  total cost: ${d['total_cost']:.6f}")
             case "pipeline_error":
-                print(f"  ✗ pipeline error: {event.data['error']}")
+                print(f"  x pipeline error: {event.data['error']}")
 
 
 async def main() -> None:

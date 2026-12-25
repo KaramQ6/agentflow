@@ -20,7 +20,7 @@ from .hitl import ApprovalPolicy, PauseExecution
 from .llm import LLM, _estimate_prompt_tokens
 from .memory import BaseMemory
 from .tools import InvalidArguments, Tool
-from .types import AgentResult
+from .types import AgentResult, LLMResponse
 
 DEFAULT_MAX_TOOL_ITERATIONS = 6
 TOOL_OUTPUT_MAX_CHARS = 5000
@@ -74,6 +74,17 @@ def _normalized(tool_calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 _HALTED = "[NOT RUN] batch halted after a rejected call"
+
+
+def assistant_turn(response: LLMResponse, tool_calls: list[dict[str, Any]]) -> dict[str, Any]:
+    """The assistant message to send back before the answers to its tool calls."""
+    turn: dict[str, Any] = {
+        "role": "assistant", "content": response.content or None, "tool_calls": tool_calls,
+    }
+    if response.reasoning_content is not None:
+        # DeepSeek rejects a tool turn that drops it; others never send it.
+        turn["reasoning_content"] = response.reasoning_content
+    return turn
 
 
 def _guarded(target: Any) -> bool:
@@ -288,10 +299,6 @@ class AgentSpec:
             metadata["model"] = model_name
         self._check_finish(content, finish_reason, metadata)
 
-        # M3: Persist this agent's output back to memory for downstream agents.
-        if self._memory is not None and content:
-            await self._memory.save_context(effective_session, self.name, content)
-
         data: dict[str, Any] | None = None
         if self._output_schema is not None:
             data, content, repair_tokens, repair_cost = await self._validate_output(
@@ -302,6 +309,10 @@ class AgentSpec:
             cost += repair_cost
             if repair_tokens:
                 cached = False  # a repair round-trip means this was not a pure cache hit
+
+        # After validation, so memory never holds a reply the schema rejected.
+        if self._memory is not None and content:
+            await self._memory.save_context(effective_session, self.name, content)
 
         duration = time.perf_counter() - start
         return AgentResult(
@@ -431,7 +442,7 @@ class AgentSpec:
                 return response.content, total_tokens, total_cost, model_name, trace, response.finish_reason
 
             batch = _normalized(response.tool_calls)
-            messages.append({"role": "assistant", "content": response.content or None, "tool_calls": batch})
+            messages.append(assistant_turn(response, batch))
 
             # Results are kept by position in the batch, never by call id, so two
             # calls that share an id each keep their own result (NEW-03).
@@ -766,9 +777,6 @@ class AgentSpec:
         total_tokens = tokens_used
         total_cost = cost
 
-        if self._memory is not None and content:
-            await self._memory.save_context(effective_session, self.name, content)
-
         metadata: dict[str, Any] = {
             "model": model_name,
             "tool_calls": final_trace,
@@ -782,6 +790,10 @@ class AgentSpec:
             metadata["validated_output"] = data
             total_tokens += repair_tokens
             total_cost += repair_cost
+
+        # After validation, so memory never holds a reply the schema rejected.
+        if self._memory is not None and content:
+            await self._memory.save_context(effective_session, self.name, content)
 
         duration = time.perf_counter() - start
         return AgentResult(

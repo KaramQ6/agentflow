@@ -27,6 +27,8 @@ class RateLimiter:
     """
 
     def __init__(self, requests_per_minute: int, max_concurrent: int = 10):
+        if requests_per_minute < 1 or max_concurrent < 1:
+            raise ValueError("requests_per_minute and max_concurrent must be at least 1")
         self._rpm = requests_per_minute
         self._semaphore = asyncio.Semaphore(max_concurrent)
         # Track timestamps of recent requests within the 60s window

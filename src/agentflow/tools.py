@@ -24,7 +24,7 @@ import typing
 from collections.abc import Callable
 from typing import Any, Literal
 
-from pydantic import ConfigDict, create_model
+from pydantic import BaseModel, ConfigDict, create_model
 
 from .exceptions import ToolError
 
@@ -65,10 +65,15 @@ class Tool:
         if effect not in (None, "read", "write"):
             raise ValueError(f"effect must be 'read', 'write' or None, got {effect!r}")
         self.func = func
-        self.name = name or func.__name__
+        resolved_name = name or getattr(func, "__name__", None)
+        if resolved_name is None:
+            raise ToolError(repr(func), "has no __name__; pass name=")
+        self.name: str = resolved_name
         self.description = description or inspect.getdoc(func) or ""
         self.effect = effect
-        self._is_async = asyncio.iscoroutinefunction(func)
+        self._is_async = inspect.iscoroutinefunction(func) or inspect.iscoroutinefunction(
+            getattr(func, "__call__", None)  # noqa: B004 - looking for an async __call__
+        )
         if effect == "write" and not self._is_async:
             raise TypeError(
                 f"tool {self.name!r}: a write tool must be async. A sync function runs in a "
@@ -157,7 +162,12 @@ def tool(
 
 
 def _build_args_model(func: Callable[..., Any], tool_name: str) -> Any:
-    """Build a Pydantic model describing ``func``'s call signature."""
+    """Build a Pydantic model describing ``func``'s call signature.
+
+    Raises:
+        ToolError: The signature cannot be offered to a model. Better at definition
+            than on the model's first call.
+    """
     sig = inspect.signature(func)
     # Under ``from __future__ import annotations`` every annotation is a string. Resolve them in
     # the function's own module, or a Literal or an alias cannot be found (TOOL-1).
@@ -169,13 +179,26 @@ def _build_args_model(func: Callable[..., Any], tool_name: str) -> Any:
     for pname, param in sig.parameters.items():
         if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
             continue
-        annotation = hints.get(pname, param.annotation if param.annotation is not inspect.Parameter.empty else str)
+        if param.kind is inspect.Parameter.POSITIONAL_ONLY:
+            raise ToolError(tool_name, f"parameter '{pname}' is positional-only")
+        if pname.startswith("_") or pname == "model_config":
+            raise ToolError(tool_name, f"parameter name '{pname}' is reserved; rename it")
+        annotation = hints.get(pname, _annotation(param))
         default = ... if param.default is inspect.Parameter.empty else param.default
         fields[pname] = (annotation, default)
     # Unknown arguments and NaN/Infinity are refused, never dropped or passed on:
     # a speed limit silently ignored, or an infinite speed, reaches an actuator.
     strict = ConfigDict(extra="forbid", allow_inf_nan=False)
     return create_model(f"{tool_name}_Args", __config__=strict, **fields)
+
+
+def _annotation(param: inspect.Parameter) -> Any:
+    """The parameter's type; an untyped one takes its default's type, else a string."""
+    if param.annotation is not param.empty:
+        return param.annotation
+    if param.default is param.empty:
+        return str
+    return Any if param.default is None else type(param.default)
 
 
 def _clean_schema(schema: dict[str, Any]) -> dict[str, Any]:
@@ -191,6 +214,12 @@ def _stringify(value: Any) -> str:
     """Coerce a tool return value into a string the model can consume."""
     if isinstance(value, str):
         return value
+    if isinstance(value, BaseModel):
+        return value.model_dump_json()
     if isinstance(value, dict | list | tuple):
-        return json.dumps(value, default=str)
+        return json.dumps(value, default=_jsonable)
     return str(value)
+
+
+def _jsonable(value: Any) -> Any:
+    return value.model_dump(mode="json") if isinstance(value, BaseModel) else str(value)
