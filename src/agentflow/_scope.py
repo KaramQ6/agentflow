@@ -13,8 +13,12 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from .exceptions import BudgetExceededError
+
+if TYPE_CHECKING:
+    from .hitl import ApprovalPolicy
 
 
 @dataclass
@@ -45,6 +49,7 @@ class Budget:
         self.limit = limit
         self.spent = spent
         self.reserved = 0.0
+        self.in_flight = 0  # counted, not inferred from `reserved`: floats leave a residue
         self.blocked: Exception | None = None
         self._settled = asyncio.Event()
 
@@ -59,14 +64,16 @@ class Budget:
                 raise self.blocked
             if self.spent + self.reserved + amount <= self.limit:
                 self.reserved += amount
+                self.in_flight += 1
                 return
-            if self.reserved <= 0:
+            if self.in_flight == 0:
                 raise self.block(BudgetExceededError(self.limit, round(self.spent, 6)))
             self._settled.clear()
             await self._settled.wait()
 
     def settle(self, reserved: float, billed: float) -> None:
-        self.reserved -= reserved
+        self.in_flight -= 1
+        self.reserved = self.reserved - reserved if self.in_flight else 0.0
         self.spent += billed
         self._settled.set()
 
@@ -78,11 +85,15 @@ class RunScope:
     ``discarded`` is spend whose agent result was thrown away: failed or cancelled
     attempts. Successful results carry their own cost, so a run's total is the sum
     of its results plus ``discarded``.
+
+    ``approval_policy`` is the pipeline's. An agent that is handed no policy but finds
+    one here is running inside another agent, where nothing can pause for a human.
     """
 
     run_id: str
     discarded: Spend = field(default_factory=Spend)
     budget: Budget | None = None
+    approval_policy: ApprovalPolicy | None = None
 
 
 _scope: ContextVar[RunScope | None] = ContextVar("agentflow_run_scope", default=None)

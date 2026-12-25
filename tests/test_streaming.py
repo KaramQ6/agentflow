@@ -2,6 +2,7 @@
 
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from openai import APIError
 
@@ -46,7 +47,7 @@ async def test_astream_wraps_api_error(monkeypatch):
     llm = LLM(api_key="test")
 
     async def boom(**kwargs):
-        raise APIError("down", request=None, body=None)  # type: ignore[arg-type]
+        raise APIError("down", request=httpx.Request("POST", "http://x"), body=None)
 
     monkeypatch.setattr(llm._client.chat.completions, "create", boom)
 

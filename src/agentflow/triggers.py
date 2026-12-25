@@ -18,19 +18,52 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sys
 import time
 from abc import ABC, abstractmethod
-from collections.abc import AsyncGenerator, Callable
-from typing import Any
+from collections.abc import AsyncGenerator, Callable, Coroutine
+from typing import Any, TypeVar
 
 from pydantic import BaseModel, ValidationError
 
 try:
     import aiomqtt  # noqa: F401
 except ImportError:  # pragma: no cover
-    aiomqtt = None
+    aiomqtt = None  # type: ignore[assignment,unused-ignore]
 
 _logger = logging.getLogger(__name__)
+
+T = TypeVar("T")
+
+
+def run(main: Coroutine[Any, Any, T]) -> T:
+    """``asyncio.run`` for programs that use MQTT.
+
+    The MQTT client needs ``loop.add_reader``, which the default Windows loop does not
+    have. That other loop cannot start subprocesses, so on Windows do not combine MQTT
+    with ``SubprocessSandbox`` in one process. Elsewhere this is plain ``asyncio.run``.
+    """
+    if sys.platform != "win32":
+        return asyncio.run(main)
+    if sys.version_info >= (3, 11):
+        with asyncio.Runner(loop_factory=asyncio.SelectorEventLoop) as runner:
+            return runner.run(main)
+    loop = asyncio.SelectorEventLoop()
+    try:
+        return loop.run_until_complete(main)
+    finally:
+        loop.run_until_complete(loop.shutdown_asyncgens())
+        loop.close()
+
+
+def _require_selector_loop() -> None:
+    """Fail with the fix, instead of reconnecting forever on a loop that cannot work."""
+    proactor = getattr(asyncio, "ProactorEventLoop", None)
+    if proactor is not None and isinstance(asyncio.get_running_loop(), proactor):
+        raise RuntimeError(
+            "MQTT does not work on the default Windows event loop. Start the program with "
+            "agentflow.triggers.run(main()) instead of asyncio.run(main())."
+        )
 
 
 class BaseTrigger(ABC):
@@ -112,6 +145,7 @@ class MQTTTrigger(BaseTrigger):
                 "pip install agentflowkit[mqtt]"
             )
 
+        _require_selector_loop()
         async with aiomqtt.Client(
             hostname=self._broker,
             port=self._port,
@@ -127,7 +161,7 @@ class MQTTTrigger(BaseTrigger):
 
                 ctx: dict[str, Any] = {
                     "topic": message.topic.value,
-                    "qos": message.qos.value,
+                    "qos": int(message.qos),
                     "payload_raw": payload_str,
                 }
 
@@ -257,6 +291,8 @@ class MQTTDaemon:
         backoff_base: Base delay in seconds for exponential backoff (default 1.0).
         backoff_max: Maximum backoff delay in seconds (default 60.0).
         backoff_jitter: Add random jitter up to this many seconds (default 0.5).
+        max_concurrent: Handlers allowed in flight at once; the listener stops
+            reading messages while they are all busy. ``None`` (default) is unlimited.
 
     Example::
 
@@ -281,7 +317,11 @@ class MQTTDaemon:
         backoff_base: float = 1.0,
         backoff_max: float = 60.0,
         backoff_jitter: float = 0.5,
+        max_concurrent: int | None = None,
     ):
+        if max_concurrent is not None and max_concurrent < 1:
+            raise ValueError(f"max_concurrent must be at least 1, got {max_concurrent}")
+        self._slots = asyncio.Semaphore(max_concurrent) if max_concurrent is not None else None
         self._broker = broker
         self._port = port
         self._topic = topic
@@ -295,6 +335,38 @@ class MQTTDaemon:
         # Strong references to in-flight handler tasks; asyncio only keeps
         # weak references, so unanchored tasks can be garbage-collected mid-run.
         self._handler_tasks: set[asyncio.Task[Any]] = set()
+
+    def _task_prompt(self, payload: Any, topic: str) -> str | None:
+        """The prompt for *payload*, or None if it should not trigger.
+
+        Anyone who can publish to the topic chooses the payload, so nothing in it may
+        reach the reconnect handler: one retained bad message would loop forever.
+        """
+        if not isinstance(payload, dict):
+            _logger.debug("MQTT payload on %s is not a JSON object", topic)
+            return None
+        try:
+            return self._policy.build_task_prompt(payload) if self._policy.evaluate(payload) else None
+        except Exception:
+            _logger.exception("Trigger policy failed on a message from %s; skipping it", topic)
+            return None
+
+    async def _dispatch(
+        self, task_prompt: str, payload: dict[str, Any], ctx: dict[str, Any]
+    ) -> None:
+        """Run the handler in the background, waiting for a free slot first."""
+        if self._slots is not None:
+            await self._slots.acquire()
+        task = asyncio.create_task(self._handler(task_prompt, payload, ctx))
+        self._handler_tasks.add(task)
+        task.add_done_callback(self._handler_done)
+
+    def _handler_done(self, task: asyncio.Task[Any]) -> None:
+        self._handler_tasks.discard(task)
+        if self._slots is not None:
+            self._slots.release()
+        if not task.cancelled() and (error := task.exception()) is not None:
+            _logger.error("MQTT handler failed: %s", error, exc_info=error)
 
     async def _backoff(self, delay: float) -> float:
         """Wait *delay* seconds (plus jitter) and return the next delay."""
@@ -313,6 +385,7 @@ class MQTTDaemon:
                 "aiomqtt is required for MQTTDaemon.  Install with: "
                 "pip install agentflowkit[mqtt]"
             )
+        _require_selector_loop()
 
         delay = self._backoff_base
 
@@ -340,24 +413,19 @@ class MQTTDaemon:
                             payload_str = message.payload.decode("utf-8", errors="replace")
 
                         try:
-                            parsed: dict[str, Any] = json.loads(payload_str)
+                            parsed = json.loads(payload_str)
                         except (json.JSONDecodeError, TypeError):
                             _logger.debug("Non-JSON MQTT payload on %s", message.topic.value)
                             continue
 
                         ctx: dict[str, Any] = {
                             "topic": message.topic.value,
-                            "qos": message.qos.value,
+                            "qos": int(message.qos),
                         }
 
-                        if self._policy.evaluate(parsed):
-                            task_prompt = self._policy.build_task_prompt(parsed)
-                            # Non-blocking: spawn handler in background task
-                            task = asyncio.create_task(
-                                self._handler(task_prompt, parsed, ctx)
-                            )
-                            self._handler_tasks.add(task)
-                            task.add_done_callback(self._handler_tasks.discard)
+                        task_prompt = self._task_prompt(parsed, message.topic.value)
+                        if task_prompt is not None:
+                            await self._dispatch(task_prompt, parsed, ctx)
 
             except asyncio.CancelledError:
                 _logger.info("MQTT daemon cancelled")

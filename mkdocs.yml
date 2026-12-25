@@ -1,5 +1,5 @@
 site_name: agentflow
-site_description: Lightweight multi-agent AI pipeline framework with parallel DAG execution
+site_description: Run LLM agents in parallel, with a spending limit that holds
 repo_url: https://github.com/KaramQ6/agentflow
 repo_name: KaramQ6/agentflow
 
@@ -58,13 +58,24 @@ plugins:
 nav:
   - Home: index.md
   - Getting Started: getting-started.md
+  - Providers: providers.md
   - Guides:
+      - Command Line & Templates: guides/cli.md
+      - Pipelines: guides/pipelines.md
       - Tools & Function Calling: guides/tools.md
+      - Built-in Tools: guides/toolkit.md
+      - MCP Servers: guides/mcp.md
+      - Approvals: guides/approvals.md
+      - Side Effects Run Once: guides/effects.md
       - Memory & Context: guides/memory.md
       - Cost & Streaming: guides/cost-streaming.md
       - Observability: guides/observability.md
+      - Testing: guides/testing.md
+      - Serving: guides/serving.md
   - API Reference: reference.md
   - Decisions:
       - Fail-fast DAG levels: adr/0001-fail-fast-dag-levels.md
       - Structured output: adr/0002-structured-output-via-prompt-and-repair.md
       - Unpriced models: adr/0003-unpriced-models-report-zero-loudly.md
+      - Effect ledger: adr/0004-effect-ledger-for-side-effecting-tools.md
+      - Eager scheduling: adr/0005-eager-scheduling-is-opt-in.md

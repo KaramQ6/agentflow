@@ -9,16 +9,18 @@ import time
 import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, TypeVar
 
 from pydantic import BaseModel, ValidationError
 
-from .exceptions import AgentError, AgentOutputValidationError, ToolError
+from ._scope import current_scope
+from .effects import EffectUncertainError, current_effects, run_tool_once
+from .exceptions import AgentError, AgentOutputValidationError, LLMError, ToolError
 from .hitl import ApprovalPolicy, PauseExecution
 from .llm import LLM
 from .memory import BaseMemory
 from .tools import Tool
-from .types import AgentResult
+from .types import AgentResult, LLMResponse
 
 DEFAULT_MAX_TOOL_ITERATIONS = 6
 TOOL_OUTPUT_MAX_CHARS = 5000
@@ -29,12 +31,79 @@ DEFAULT_OUTPUT_RETRIES = 1
 
 _log = logging.getLogger("agentflow.agent")
 
+T = TypeVar("T")
+
+
+async def await_all(tasks: list[tuple[str, asyncio.Task[T]]]) -> dict[str, T]:
+    """Await keyed *tasks* that are already running; if one fails, cancel the rest.
+
+    Without the cancellation a timed-out or failed agent would leave tools running,
+    still able to write, after its pipeline had already raised.
+    """
+    try:
+        return {key: await task for key, task in tasks}
+    except BaseException:
+        for _, task in tasks:
+            task.cancel()
+        await asyncio.gather(*(task for _, task in tasks), return_exceptions=True)
+        raise
+
+
+def trim_messages(messages: list[dict[str, Any]], limit: int = MESSAGES_MAX_LENGTH) -> None:
+    """Drop the oldest whole turns, in place, until at most *limit* messages remain.
+
+    A turn is an assistant message and the tool messages answering it. Providers reject
+    a tool message whose request is gone, so turns are never split, and the newest turn
+    is kept even when it exceeds the limit on its own. The system and user messages at
+    the front always stay.
+    """
+    overflow = len(messages) - limit
+    if overflow <= 0:
+        return
+    turn_starts = [i for i in range(2, len(messages)) if messages[i]["role"] != "tool"]
+    if not turn_starts:
+        return
+    keep_from = next((i for i in turn_starts if i - 2 >= overflow), turn_starts[-1])
+    del messages[2:keep_from]
+
 
 def _truncate_output(output: str, max_chars: int = TOOL_OUTPUT_MAX_CHARS) -> str:
     """Truncate tool output if it exceeds *max_chars*, appending a truncation marker."""
     if len(output) <= max_chars:
         return output
     return output[:max_chars] + f"...[Truncated: {len(output) - max_chars} chars]"
+
+
+def assistant_turn(response: LLMResponse) -> dict[str, Any]:
+    """The assistant message to send back before the answers to its tool calls."""
+    turn: dict[str, Any] = {
+        "role": "assistant",
+        "content": response.content or None,
+        "tool_calls": response.tool_calls,
+    }
+    if response.reasoning_content is not None:
+        # DeepSeek rejects a tool turn that drops it; others never send it.
+        turn["reasoning_content"] = response.reasoning_content
+    return turn
+
+
+_DELEGATED_APPROVAL_ERROR = (
+    "Error: tool '{}' needs human approval and cannot run inside a delegated worker."
+)
+
+
+def needs_unavailable_approval(
+    policy: ApprovalPolicy | None, tool_name: str, arguments: str
+) -> bool:
+    """Whether the run's policy guards this call but this agent has no way to ask.
+
+    A supervisor's workers run inside its tool call, so they cannot pause the pipeline.
+    Refusing is the safe answer; running the tool would bypass the policy.
+    """
+    scope = current_scope()
+    if policy is not None or scope is None or scope.approval_policy is None:
+        return False
+    return scope.approval_policy.requires_approval(tool_name, arguments)
 
 
 def _strip_json_fence(content: str) -> str:
@@ -229,10 +298,6 @@ class AgentSpec:
             cached = response.cached
             metadata["model"] = model_name
 
-        # M3: Persist this agent's output back to memory for downstream agents.
-        if self._memory is not None and content:
-            await self._memory.save_context(effective_session, self.name, content)
-
         data: dict[str, Any] | None = None
         if self._output_schema is not None:
             data, content, repair_tokens, repair_cost = await self._validate_output(
@@ -243,6 +308,11 @@ class AgentSpec:
             cost += repair_cost
             if repair_tokens:
                 cached = False  # a repair round-trip means this was not a pure cache hit
+
+        # M3: Persist this agent's output back to memory for downstream agents. After
+        # validation, so memory never holds a reply the schema rejected.
+        if self._memory is not None and content:
+            await self._memory.save_context(effective_session, self.name, content)
 
         duration = time.perf_counter() - start
         return AgentResult(
@@ -360,10 +430,11 @@ class AgentSpec:
                     response = await llm.generate(messages, tools=self._openai_tools)
                     break
                 except Exception as exc:
-                    if retry == LLM_RETRIES_PER_ITERATION:
+                    permanent = isinstance(exc, LLMError) and not exc.retryable
+                    if permanent or retry == LLM_RETRIES_PER_ITERATION:
                         raise AgentError(
                             self.name,
-                            f"LLM call failed after {LLM_RETRIES_PER_ITERATION + 1} iteration-level attempts",
+                            f"LLM call failed after {retry + 1} iteration-level attempts: {exc}",
                         ) from exc
                     _log.warning(
                         "LLM generation retry in agent %s (iteration %d, attempt %d)",
@@ -379,13 +450,7 @@ class AgentSpec:
             if not tool_calls:
                 return response.content, total_tokens, total_cost, model_name, trace
 
-            messages.append(
-                {
-                    "role": "assistant",
-                    "content": response.content or None,
-                    "tool_calls": tool_calls,
-                }
-            )
+            messages.append(assistant_turn(response))
 
             # Separate duplicate calls from new ones; duplicates get an
             # immediate error observation without being re-executed.
@@ -418,8 +483,7 @@ class AgentSpec:
                         # dispatched tasks would otherwise leak, and the saved
                         # conversation must contain a tool message for every
                         # already-processed call to stay API-valid on resume.
-                        for done_id, done_task in coros:
-                            results_map[done_id] = await done_task
+                        results_map.update(await await_all(coros))
                         for done_id in call_order:
                             _, dname, dargs, doutput = results_map[done_id]
                             doutput = _truncate_output(doutput)
@@ -430,13 +494,6 @@ class AgentSpec:
                                 {"role": "tool", "tool_call_id": done_id, "content": doutput}
                             )
 
-                        pending: list[dict[str, Any]] = []
-                        pause_idx = tool_calls.index(call)
-                        for rc in tool_calls[pause_idx:]:
-                            rfn = rc["function"]
-                            rkey = (rfn["name"], rfn["arguments"])
-                            if rkey not in seen_calls:
-                                pending.append(rc)
                         raise PauseExecution(
                             agent_name=self.name,
                             tool_name=name,
@@ -447,10 +504,17 @@ class AgentSpec:
                             total_cost=total_cost,
                             model_name=model_name,
                             trace=trace,
-                            pending_calls=pending,
+                            # Duplicates included: every call needs an answer on resume.
+                            pending_calls=tool_calls[len(call_order):],
                             seen_calls=[[n, a] for n, a in seen_calls],
                             iterations_used=iteration,
                         )
+                    if needs_unavailable_approval(approval_policy, name, arguments):
+                        results_map[call["id"]] = (
+                            call["id"], name, arguments, _DELEGATED_APPROVAL_ERROR.format(name)
+                        )
+                        call_order.append(call["id"])
+                        continue
                     seen_calls.add(key)
                     coros.append(
                         (call["id"], asyncio.create_task(self._execute_single_tool(call, tool_map)))
@@ -458,9 +522,7 @@ class AgentSpec:
                 call_order.append(call["id"])
 
             # Await all unique tool calls (they were dispatched concurrently).
-            if coros:
-                for cid, task in coros:
-                    results_map[cid] = await task
+            results_map.update(await await_all(coros))
 
             # Append results in the original tool_calls order.
             for call_id in call_order:
@@ -471,11 +533,7 @@ class AgentSpec:
                     {"role": "tool", "tool_call_id": call_id, "content": output}
                 )
 
-            # Sliding window — keep system + user, drop oldest tool pairs
-            # when the message list grows too large.
-            if len(messages) > MESSAGES_MAX_LENGTH:
-                overflow = len(messages) - MESSAGES_MAX_LENGTH
-                messages[2:2 + overflow] = []
+            trim_messages(messages)
 
         raise AgentError(
             self.name,
@@ -500,11 +558,17 @@ class AgentSpec:
         else:
             _log.info("Tool executing in agent %s: %s(%s)", self.name, name, arguments[:120])
             try:
-                output = await target.acall(arguments)
+                effects = current_effects()
+                if effects is None:
+                    output = await target.acall(arguments)
+                else:
+                    output = await run_tool_once(target, arguments, effects)
                 _log.info(
                     "Tool completed in agent %s: %s (output %d chars)",
                     self.name, name, len(output),
                 )
+            except EffectUncertainError:
+                raise  # the model cannot resolve this; stop the agent
             except ToolError as e:
                 output = f"Error: {e}"
                 _log.error("Tool error in agent %s: %s — %s", self.name, name, e)
@@ -563,6 +627,9 @@ class AgentSpec:
 
         if pending_calls:
             paused_call = pending_calls[0]
+            # The human decided on this call: an identical one later in the batch is a
+            # duplicate, not a second execution.
+            seen_calls.add((paused_call["function"]["name"], paused_call["function"]["arguments"]))
             if approved:
                 call_id, name, args, output = await self._execute_single_tool(
                     paused_call, tool_map
@@ -588,9 +655,29 @@ class AgentSpec:
                     }
                 )
 
-            for call in pending_calls[1:]:
+            for index, call in enumerate(pending_calls[1:], start=1):
                 fn = call["function"]
                 key = (fn["name"], fn["arguments"])
+                if (
+                    key not in seen_calls
+                    and effective_policy is not None
+                    and effective_policy.requires_approval(*key)
+                ):
+                    # The decision covered one call. This one needs its own.
+                    raise PauseExecution(
+                        agent_name=self.name,
+                        tool_name=fn["name"],
+                        tool_arguments=fn["arguments"],
+                        tool_call_id=call["id"],
+                        messages=messages,
+                        total_tokens=pause_data["total_tokens"],
+                        total_cost=pause_data["total_cost"],
+                        model_name=pause_data["model_name"],
+                        trace=pause_data["trace"],
+                        pending_calls=pending_calls[index:],
+                        seen_calls=[[n, a] for n, a in seen_calls],
+                        iterations_used=pause_data["iterations_used"],
+                    )
                 if key in seen_calls:
                     messages.append(
                         {
@@ -631,9 +718,6 @@ class AgentSpec:
         total_tokens = tokens_used
         total_cost = cost
 
-        if self._memory is not None and content:
-            await self._memory.save_context(effective_session, self.name, content)
-
         metadata: dict[str, Any] = {
             "model": model_name,
             "tool_calls": final_trace,
@@ -646,6 +730,9 @@ class AgentSpec:
             metadata["validated_output"] = data
             total_tokens += repair_tokens
             total_cost += repair_cost
+
+        if self._memory is not None and content:
+            await self._memory.save_context(effective_session, self.name, content)
 
         duration = time.perf_counter() - start
         return AgentResult(

@@ -14,6 +14,13 @@ from agentflow.agent import BaseAgent
 from agentflow.triggers import BaseTrigger, MQTTTrigger
 from agentflow.types import AgentResult
 
+
+@pytest.fixture(autouse=True)
+def any_event_loop(monkeypatch):
+    """The fake broker needs no sockets, so it runs on the Windows default loop too."""
+    monkeypatch.setattr("agentflow.triggers._require_selector_loop", lambda: None)
+
+
 # ── Shared test helpers ──────────────────────────────────────────────────────────
 
 
@@ -94,9 +101,7 @@ def _make_fake_message(topic_str: str, payload_str: str, qos: int = 0):
     topic_obj.value = topic_str
     msg.topic = topic_obj
 
-    qos_obj = type("QoS", (), {})()
-    qos_obj.value = qos
-    msg.qos = qos_obj
+    msg.qos = qos  # aiomqtt.Message.qos is a plain int
 
     return msg
 

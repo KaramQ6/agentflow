@@ -104,6 +104,12 @@ here. The opt-in modules at the bottom are explicitly *not* covered by semver.
 Imported by full path, **not** covered by the stability contract. Each may
 change or disappear in any release.
 
+::: agentflow.testing
+
+::: agentflow.toolkit
+
+::: agentflow.contrib.mcp.mcp_tools
+
 ::: agentflow.contrib.otel.OTelHooks
 
 ::: agentflow.triggers.BaseTrigger
@@ -116,4 +122,14 @@ change or disappear in any release.
 
 ::: agentflow.triggers.MQTTDaemon
 
+::: agentflow.triggers.run
+
 ::: agentflow.swarm_routing.DynamicSupervisorAgent
+
+::: agentflow.effects.InMemoryLedger
+
+::: agentflow.effects.SqliteLedger
+
+::: agentflow.effects.EffectUncertainError
+
+::: agentflow.effects.run_tool_once

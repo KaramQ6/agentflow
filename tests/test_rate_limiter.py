@@ -1,10 +1,11 @@
 """Tests for the async RateLimiter."""
 
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 
-from agentflow import RateLimiter
+from agentflow import RateLimiter, rate_limiter
 
 
 @pytest.mark.asyncio
@@ -41,12 +42,15 @@ async def test_rpm_window_forces_wait(monkeypatch):
 
     slept: list[float] = []
     real_sleep = asyncio.sleep
+    clock = SimpleNamespace(now=1000.0)
 
     async def fake_sleep(seconds):
         slept.append(seconds)
-        await real_sleep(0)  # record but don't actually wait
+        clock.now += seconds  # the clock must move too, or the limiter spins for a real minute
+        await real_sleep(0)
 
     monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(rate_limiter, "time", SimpleNamespace(monotonic=lambda: clock.now))
 
     # Fill the per-minute window (2 requests), then a third must wait.
     for _ in range(2):
@@ -55,4 +59,4 @@ async def test_rpm_window_forces_wait(monkeypatch):
     await limiter.acquire()
     limiter.release()
 
-    assert slept and slept[0] > 0
+    assert slept == [pytest.approx(60.01)], "one wait, for the full remaining window"

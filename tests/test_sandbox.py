@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 import shutil
 import tempfile
+import threading
 from unittest import mock
 
 import pytest
@@ -185,9 +185,9 @@ class TestDockerSandbox:
     @pytest.mark.asyncio
     async def test_unsupported_language(self):
         sandbox = DockerSandbox(auto_pull=False)
-        async with sandbox:
-            with pytest.raises(SandboxError, match="Unsupported language"):
-                await sandbox.execute_code("ruby", "puts 'hi'")
+        sandbox._client = mock.MagicMock()  # rejected before any daemon call
+        with pytest.raises(SandboxError, match="Unsupported language"):
+            await sandbox.execute_code("ruby", "puts 'hi'")
 
     @pytest.mark.asyncio
     async def test_execute_python_mocked(self):
@@ -235,11 +235,10 @@ class TestDockerSandbox:
         mock_client = mock.MagicMock()
         mock_container = mock.MagicMock()
 
-        async def slow_wait():
-            await asyncio.sleep(60)
-            return {"StatusCode": 0}
-
-        mock_container.wait.side_effect = slow_wait
+        # container.wait is a blocking SDK call that returns once the container is killed.
+        killed = threading.Event()
+        mock_container.wait.side_effect = lambda: killed.wait(10)
+        mock_container.kill.side_effect = killed.set
         mock_client.containers.run.return_value = mock_container
 
         sandbox = DockerSandbox(auto_pull=False)
