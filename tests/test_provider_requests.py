@@ -13,12 +13,16 @@ import subprocess
 import sys
 from pathlib import Path
 
+import openai
+
+try:  # openai 3.x switched its HTTP client to httpx2; 1.x and 2.x use httpx
+    import httpx2 as httpx
+except ImportError:
+    import httpx
+
 import pytest
 
-openai = pytest.importorskip("openai")
-httpx = pytest.importorskip("httpx")
-
-from agentflow import (  # noqa: E402
+from agentflow import (
     LLM,
     Agent,
     ApprovalPolicy,
