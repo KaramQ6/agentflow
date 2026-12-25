@@ -31,6 +31,18 @@ def test_tool_decorator_with_overrides():
     assert raw.description == "custom desc"
 
 
+def test_validate_coerces_arguments_without_running_the_function():
+    calls = []
+
+    @tool
+    def add(a: int, b: int) -> int:
+        calls.append(1)
+        return a + b
+
+    assert add._validate('{"a": "2", "b": 3}') == {"a": 2, "b": 3}, "validated kwargs not coerced"
+    assert calls == [], "_validate must not invoke the function"
+
+
 def test_tool_schema_types_and_required():
     @tool
     def weather(city: str, unit: str = "celsius") -> str:

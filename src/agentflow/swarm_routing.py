@@ -21,7 +21,7 @@ import warnings
 from typing import Any
 
 from .agent import DEFAULT_MAX_TOOL_ITERATIONS, MESSAGES_MAX_LENGTH, BaseAgent, _truncate_output
-from .exceptions import AgentError
+from .exceptions import AgentError, EffectUncertainError
 from .llm import LLM
 from .tools import Tool
 from .types import AgentResult
@@ -160,6 +160,8 @@ class DynamicSupervisorAgent(BaseAgent):
             # execution.
             assert self._llm is not None, "LLM must be set during execute()"
             result = await worker.execute(sub_task, {}, llm=self._llm)
+        except EffectUncertainError:
+            raise  # no model may decide to try again
         except Exception as e:
             return f"Error: Worker '{worker_name}' failed — {e}"
 
@@ -307,6 +309,8 @@ class DynamicSupervisorAgent(BaseAgent):
                 "DynamicSupervisor %s delegating to tool: %s", self.name, name,
             )
         except Exception as e:
+            if isinstance(e.__cause__, EffectUncertainError):
+                raise e.__cause__ from None
             output = f"Error: {e}"
             _log.error(
                 "Delegation error in DynamicSupervisor %s: %s — %s",

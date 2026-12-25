@@ -106,9 +106,13 @@ here. The opt-in modules at the bottom are explicitly *not* covered by semver.
 Imported by full path, **not** covered by the stability contract. Each may
 change or disappear in any release.
 
-::: agentflow.contrib.otel.OTelHooks
+::: agentflow.testing
 
-::: agentflow.testing.ScriptedLLM
+::: agentflow.toolkit
+
+::: agentflow.contrib.mcp.mcp_tools
+
+::: agentflow.contrib.otel.OTelHooks
 
 ::: agentflow.effects.InMemoryLedger
 

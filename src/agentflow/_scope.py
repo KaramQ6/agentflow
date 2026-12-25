@@ -50,6 +50,7 @@ class Budget:
         self.limit = limit
         self.spent = spent
         self.reserved = 0.0
+        self.in_flight = 0  # counted, not inferred from `reserved`: floats leave a residue
         self.blocked: Exception | None = None
         self._settled = asyncio.Event()
 
@@ -64,14 +65,16 @@ class Budget:
                 raise self.blocked
             if self.spent + self.reserved + amount <= self.limit:
                 self.reserved += amount
+                self.in_flight += 1
                 return
-            if self.reserved <= 0:
+            if self.in_flight == 0:
                 raise self.block(BudgetExceededError(self.limit, round(self.spent, 6)))
             self._settled.clear()
             await self._settled.wait()
 
     def settle(self, reserved: float, billed: float) -> None:
-        self.reserved -= reserved
+        self.in_flight -= 1
+        self.reserved = self.reserved - reserved if self.in_flight else 0.0
         self.spent += billed
         self._settled.set()
 

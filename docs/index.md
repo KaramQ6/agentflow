@@ -1,42 +1,27 @@
 # agentflow
 
-**Lightweight multi-agent AI pipeline framework** — define agents with decorators,
-wire them into a DAG, and run independent stages **in parallel** with tool calling,
-caching, cost tracking, timeouts, and real-time streaming.
+**Run LLM agents in parallel, with a spending limit that holds.**
 
-```python
-from agentflow import Agent, Pipeline, LLM, tool
-
-@tool
-def percentage(part: float, whole: float) -> float:
-    """Return `part` percent of `whole`."""
-    return part / 100 * whole
-
-@Agent(name="analyst", role="Analyst", tools=[percentage])
-async def analyst(task: str, context: dict) -> str:
-    return task
-
-pipe = Pipeline(llm=LLM(model="gpt-4o-mini", api_key="..."))
-pipe.add(analyst)
-result = await pipe.run("What is 12.5% of 4,800?")
-print(result.output, result.total_cost)
-```
-
-## Why agentflow?
-
-- **Parallel DAG execution** — independent agents at the same level run concurrently via `asyncio.gather()`.
-- **Real tools, not just chains** — the `@tool` decorator turns any Python function into an LLM tool; agents run a ReAct loop.
-- **Cost tracking** — per-agent and per-pipeline USD cost from built-in pricing tables.
-- **Token streaming** — `LLM.astream()` yields tokens for interactive UIs.
-- **Production resilience** — exponential backoff with jitter, `Retry-After` support, per-agent timeouts, pipeline retries.
-- **Observability** — lifecycle hooks for logging, metrics, or tracing; structured JSON logs.
-- **Minimal deps** — only `openai` + `pydantic`. Fully typed, `py.typed` shipped.
-
-## Install
+agentflow is a small, typed Python library. You write agents as functions and say which
+depends on which. It runs everything that can run at the same time, stops before a run
+passes its budget, and pauses when a person has to approve something.
 
 ```bash
 pip install agentflowkit
-pip install "agentflowkit[redis]"   # optional Redis cache backend
+agentflowkit new quickstart
+cd quickstart
+python demo.py        # offline: no API key, no network
 ```
 
-Continue to [Getting Started](getting-started.md).
+| I want to | Read |
+|---|---|
+| Write my first pipeline | [Getting started](getting-started.md) |
+| Connect OpenAI, Claude, Gemini, Groq or a local model | [Providers](providers.md) |
+| Start from a working project, or run one from a shell | [Command line and templates](guides/cli.md) |
+| Control order, speed, retries and conditions | [Pipelines](guides/pipelines.md) |
+| Let agents call functions | [Tools](guides/tools.md), [built-in tools](guides/toolkit.md), [MCP servers](guides/mcp.md) |
+| Limit and track cost | [Cost and streaming](guides/cost-streaming.md) |
+| Make a person approve an action | [Approvals](guides/approvals.md) |
+| Stop a retry from charging twice | [Side effects run once](guides/effects.md) |
+| Test without a model | [Testing](guides/testing.md) |
+| Serve it over HTTP or MQTT | [Serving](guides/serving.md) |

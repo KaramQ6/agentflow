@@ -37,7 +37,11 @@ Covered semantics (not just names):
   a sibling paused for HITL approval (the pause is not persisted).
 - Failure cancels the rest of the level; a `PauseExecution` does not
   (see [ADR 0001](docs/adr/0001-fail-fast-dag-levels.md)).
-- `BudgetExceededError.partial_result` carries the completed levels.
+- `BudgetExceededError.partial_result` carries the agents that completed.
+- `Pipeline(schedule="level")` is the default. `"eager"` returns the same results in the same
+  order; its conditions see only declared dependencies
+  (see [ADR 0007](docs/adr/0007-eager-scheduling-is-opt-in.md)). *Added after 0.8.0.*
+- `LLM` sends `temperature` only when it is set. *Changed after 0.8.0.*
 - `output_schema` puts the schema in the prompt and repairs an invalid reply
   `output_retries` times before raising
   (see [ADR 0002](docs/adr/0002-structured-output-via-prompt-and-repair.md)).
@@ -90,8 +94,12 @@ Importable by full path, excluded from the stability contract:
 - `agentflow.swarm_routing` — `DynamicSupervisorAgent`. **Deprecated in 0.8.0,
   removed in 0.9.0** (see below)
 - `agentflow.effects` — effect ledgers (`InMemoryLedger`, `SqliteLedger`)
-- `agentflow.testing` — `ScriptedLLM`, `reply`, `call` for tests
-- `agentflow.contrib.*` — third-party bridges (e.g. `contrib.otel.OTelHooks`)
+- `agentflow.testing` — `ScriptedLLM`, `reply`, `call`, `FakeLLM`, `tool_call`, `tool_calls`
+- `agentflow.toolkit` — `calculator`, `current_time`, `http_get`, `file_tools`
+- `agentflow.contrib.*` — third-party bridges (`contrib.otel.OTelHooks`,
+  `contrib.mcp.mcp_tools`)
+- The `agentflowkit` command: its names, options and exit codes, and the content of the
+  project templates
 
 ## Current deprecations
 
@@ -126,6 +134,7 @@ The full list, with the reasons, is in [CHANGELOG.md](CHANGELOG.md).
 | Set `budget_usd` with a model that has no registered price | Raises `PipelineError` before the first call | `register_price(model, 0, 0)` for a local model, or its real price |
 | Have tools that take fewer arguments than the model sends, or pass NaN or Infinity | Refuses the call with an error observation | Declare the argument, or let the model correct itself |
 | Use `retry_failed_agents` with tools that have no `effect` | Does not retry an agent that ran one | Set `effect="read"` or `effect="write"` on each tool |
+| Rely on the default `temperature` of 0.7 | Sends none, so the provider decides (after 0.8.0) | `LLM(temperature=0.7)` |
 | Rely on a 600 s request timeout | Times out at 120 s | `LLM(timeout=600)` |
 | Have runs paused by 0.7.x | Cannot resume them | Resume or drop them before upgrading |
 | Run `MQTTDaemon` on a noisy topic | Fires once per alarm, then at most every 30 s, 5 at a time | `cooldown_s=0, max_concurrent=None` |

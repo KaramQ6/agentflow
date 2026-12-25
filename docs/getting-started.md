@@ -6,6 +6,17 @@
 pip install agentflowkit
 ```
 
+The import name is `agentflow`. The PyPI package called `agentflow` is a different project, so do
+not install both.
+
+To see a pipeline run before you have an API key:
+
+```bash
+agentflowkit new quickstart
+cd quickstart
+python demo.py
+```
+
 ## Configure a provider
 
 `LLM` speaks any OpenAI-compatible API. Point `base_url` at your provider:
@@ -14,26 +25,26 @@ pip install agentflowkit
 
     ```python
     from agentflow import LLM
-    llm = LLM(model="gpt-4o-mini", api_key="sk-...")
+    llm = LLM(model="gpt-6-luna", api_key="sk-...")
     ```
 
-=== "Groq (free)"
+=== "Groq"
 
     ```python
     llm = LLM(
-        model="llama-3.3-70b-versatile",
+        model="openai/gpt-oss-120b",
         base_url="https://api.groq.com/openai/v1",
         api_key="gsk_...",
     )
     ```
 
-=== "Anthropic (via OpenRouter)"
+=== "Anthropic"
 
     ```python
     llm = LLM(
-        model="anthropic/claude-3.5-sonnet",
-        base_url="https://openrouter.ai/api/v1",
-        api_key="sk-or-...",
+        model="claude-sonnet-5-6",
+        base_url="https://api.anthropic.com/v1/",
+        api_key="sk-ant-...",
     )
     ```
 
@@ -42,6 +53,8 @@ pip install agentflowkit
     ```python
     llm = LLM(model="llama3.2", base_url="http://localhost:11434/v1", api_key="ollama")
     ```
+
+The [provider page](providers.md) lists more, with their differences.
 
 ## Your first pipeline
 
@@ -52,7 +65,7 @@ for their prerequisites.
 import asyncio
 from agentflow import Agent, Pipeline, LLM
 
-llm = LLM(model="gpt-4o-mini", api_key="sk-...")
+llm = LLM(model="gpt-6-luna")  # reads OPENAI_API_KEY
 
 @Agent(name="researcher", role="Research Analyst")
 async def researcher(task: str, context: dict) -> str:
@@ -79,5 +92,6 @@ async def main():
 asyncio.run(main())
 ```
 
-Next: give agents [tools](guides/tools.md), track [cost and streaming](guides/cost-streaming.md),
-or add [observability](guides/observability.md).
+Next: control [order, retries and conditions](guides/pipelines.md), give agents
+[tools](guides/tools.md), set a [budget](guides/cost-streaming.md), or [test](guides/testing.md)
+without a model.
