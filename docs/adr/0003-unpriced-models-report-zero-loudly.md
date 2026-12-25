@@ -55,3 +55,11 @@ Exit path: if the drift becomes a real support burden, the table moves to a
 data file refreshed independently of releases. The `is_priced` /
 `warn_if_unpriced` / `unpriced_models` surface is unaffected by where the
 numbers come from.
+
+## Update, 2026-12-25
+
+One case now raises. With `budget_usd` set, a model without a price is refused before the first
+call, because a limit in dollars means nothing when every call counts as $0.00. Without a budget,
+the decision above is unchanged. Local models are declared free with
+`register_price(name, 0, 0)`. They are not detected by address, because a proxy on localhost may
+be billing you.

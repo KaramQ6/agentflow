@@ -167,30 +167,30 @@ def handle_event(event: Event, start_time: float) -> None:
 
     if event.type == "agent_start":
         agent = event.agent.replace("_", " ").title()
-        print(f"  {color('▶', level_color)} {BOLD}{agent}{RESET}  {DIM}(level {level}){RESET}")
+        print(f"  {color('>', level_color)} {BOLD}{agent}{RESET}  {DIM}(level {level}){RESET}")
 
     elif event.type == "agent_complete":
         agent = event.agent.replace("_", " ").title()
         tokens = event.data.get("tokens", 0)
         cached = " [cached]" if event.data.get("cached") else ""
         dur = event.data.get("duration", 0)
-        print(f"  {color('✓', GREEN)} {BOLD}{agent}{RESET}  "
+        print(f"  {color('ok', GREEN)} {BOLD}{agent}{RESET}  "
               f"{DIM}{tokens} tokens · {dur:.1f}s{cached}{RESET}")
 
     elif event.type == "agent_error":
-        print(f"  {color('✗', RED)} {event.agent}: {event.data.get('error', '')}")
+        print(f"  {color('x', RED)} {event.agent}: {event.data.get('error', '')}")
 
     elif event.type == "pipeline_complete":
         total_tokens = event.data.get("total_tokens", 0)
         total_dur = event.data.get("total_duration", 0)
         levels = event.data.get("levels_executed", 0)
         wall = elapsed
-        print(f"\n  {color('→', YELLOW)} {BOLD}Pipeline complete{RESET}  "
+        print(f"\n  {color('->', YELLOW)} {BOLD}Pipeline complete{RESET}  "
               f"{DIM}{total_tokens} tokens · {levels} levels · "
               f"wall time {wall:.2f}s (LLM sum {total_dur:.2f}s){RESET}\n")
 
     elif event.type == "pipeline_error":
-        print(f"\n  {color('✗ Pipeline error:', RED)} {event.data.get('error', '')}\n")
+        print(f"\n  {color('x Pipeline error:', RED)} {event.data.get('error', '')}\n")
 
 
 # ─── Main ──────────────────────────────────────────────────────────────────────
@@ -213,7 +213,7 @@ async def main(ticker: str) -> None:
     pipe = build_pipeline(llm)
     log = PipelineLogger("market-analysis")
 
-    print(f"\n{BOLD}Market Analysis Crew{RESET} — {color(ticker.upper(), BOLD)}")
+    print(f"\n{BOLD}Market Analysis Crew{RESET} - {color(ticker.upper(), BOLD)}")
     print(f"{DIM}Provider: {'Groq' if use_groq else 'OpenAI'} · "
           f"Model: {llm.model} · 5 agents · 3 parallel levels{RESET}\n")
 
@@ -249,7 +249,7 @@ async def main(ticker: str) -> None:
         print(f"  Rationale:  {rec.price_target_rationale[:200]}")
         print("  Key risks:")
         for risk in rec.key_risks[:3]:
-            print(f"    • {risk}")
+            print(f"    * {risk}")
     else:
         print("\nFinal output:")
         print(strategist.output if strategist else "(no output)")

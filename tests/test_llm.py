@@ -8,7 +8,7 @@ from agentflow import LLM, LLMResponse
 def test_llm_init_defaults():
     llm = LLM(api_key="test-key")
     assert llm.model == "gpt-4o-mini"
-    assert llm.temperature == 0.7
+    assert llm.temperature is None, "reasoning models reject any temperature"
     assert llm.max_tokens == 4096
     assert llm.max_retries == 2
 
@@ -121,7 +121,7 @@ async def test_generate_without_extras_sends_no_stray_kwargs():
 
     await llm.generate([{"role": "user", "content": "hi"}])
 
-    assert set(completions.kwargs) == {"model", "messages", "temperature", "max_tokens"}
+    assert set(completions.kwargs) == {"model", "messages", "max_completion_tokens"}
 
 
 @pytest.mark.asyncio

@@ -199,7 +199,8 @@ async def run_tool(target: Tool, arguments: dict[str, Any] | str, scope: EffectS
     Raises:
         ToolError: Invalid arguments (nothing recorded) or the tool failed
             (recorded ``FAILED``, so a later attempt runs it again).
-        EffectUncertainError: An earlier attempt started this effect and never finished.
+        EffectUncertainError: An earlier attempt started this effect and never finished,
+            or this one raised ``TimeoutError``, which says nothing about the other side.
         Exception: Whatever the ledger raises. The tool does not run (fail closed).
     """
     if scope is None or target.effect != "write":
@@ -217,6 +218,9 @@ async def run_tool(target: Tool, arguments: dict[str, Any] | str, scope: EffectS
     try:
         output = await target._invoke(kwargs)
     except Exception as e:
+        if isinstance(e.__cause__, TimeoutError | asyncio.TimeoutError):
+            # The other side may have acted before we stopped waiting. Leave it PENDING.
+            raise EffectUncertainError(scope.agent, target.name, key) from e
         await scope.ledger.settle(key, EffectStatus.FAILED, str(e))
         raise
     # CancelledError is not an Exception: the record stays PENDING on purpose.

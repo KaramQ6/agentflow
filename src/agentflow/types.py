@@ -47,6 +47,7 @@ class LLMResponse(BaseModel):
     cached: bool = False
     tool_calls: list[dict[str, Any]] | None = None
     finish_reason: str | None = None
+    reasoning_content: str | None = None
 
     def __getitem__(self, key: str) -> Any:
         warnings.warn(
