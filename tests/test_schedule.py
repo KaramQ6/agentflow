@@ -169,8 +169,8 @@ async def test_serve_does_not_read_ahead_of_its_free_slots():
                 yield "t", {}
 
     pipe = Pipeline(llm=FakeLLM()).add(Step("a", delay=0.2))
-    server = asyncio.create_task(pipe.serve(Flood(), max_concurrent=2))
+    server = asyncio.create_task(pipe.serve(Flood(), max_concurrent=2, max_pending=1))
     await asyncio.sleep(0.05)
     server.cancel()
     await asyncio.gather(server, return_exceptions=True)
-    assert pulled <= 3, f"pulled {pulled} messages with two slots"
+    assert pulled <= 4, f"pulled {pulled} messages with two slots and one place to wait"

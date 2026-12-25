@@ -29,7 +29,7 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from agentflow import LLM, Agent, LoggingHooks, Pipeline
-from agentflow.triggers import MQTTTrigger, run
+from agentflow.triggers import MQTTTrigger, run_mqtt
 from agentflow.types import PipelineResult
 
 # ─── Agents ──────────────────────────────────────────────────────────────────────
@@ -117,4 +117,4 @@ async def main():
 
 
 if __name__ == "__main__":
-    run(main())  # not asyncio.run: MQTT needs a different event loop on Windows
+    run_mqtt(main())  # asyncio.run on a loop aiomqtt supports, on Windows too

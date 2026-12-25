@@ -1,4 +1,4 @@
-# 0005 - Eager scheduling is available, and level scheduling stays the default
+# 0007 - Eager scheduling is available, and level scheduling stays the default
 
 Date: 2026-12-25 · Status: accepted
 
@@ -36,5 +36,5 @@ pipelines, silently and only sometimes. It can be reconsidered for 1.0.
 
 ## Consequences
 
-- Paused state now lists the settled agents instead of a level number. State saved by 0.7 can
-  still be resumed. State saved by 0.8 cannot be resumed by 0.7, which stops with an error.
+- Paused state lists the settled agents instead of a level number, so a run paused by an
+  earlier version cannot be resumed.

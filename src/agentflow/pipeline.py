@@ -13,12 +13,20 @@ from collections.abc import AsyncGenerator, Callable, Collection, Coroutine
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
+from pydantic_core import to_jsonable_python
+
 from ._frontier import Frontier
 from ._scope import Budget, RunScope, Spend, current_scope, new_run_id, run_scope, tracking
 from .agent import AgentLike, AgentSpec
-from .effects import EffectLedger, EffectScope, EffectUncertainError, using_effects
+from .effects import EffectLedger, EffectScope, InMemoryLedger, using_effects
 from .events import EventEmitter
-from .exceptions import AgentError, AgentTimeoutError, BudgetExceededError, PipelineError
+from .exceptions import (
+    AgentError,
+    AgentTimeoutError,
+    BudgetExceededError,
+    EffectUncertainError,
+    PipelineError,
+)
 from .hitl import ApprovalPolicy, PauseExecution
 from .llm import LLM, unpriced_budget_error
 from .memory import BaseMemory
@@ -65,6 +73,64 @@ def _budget_stop() -> Exception | None:
     """The run's budget refusal, if any. Agents may wrap or swallow it; the pipeline must not."""
     scope = current_scope()
     return scope.budget.blocked if scope is not None and scope.budget is not None else None
+
+
+# Pause state lives in its own memory namespace, never in the one agents read
+# their context from (HITL-5).
+_HITL_SUFFIX = "::agentflow-hitl"
+InDoubt = Literal["raise", "retry", "skip"]
+
+
+def hitl_session(session_id: str) -> str:
+    """The memory namespace that holds the pause state of *session_id*."""
+    return session_id + _HITL_SUFFIX
+
+
+def _dumps(value: Any) -> str:
+    # to_jsonable_python: datetimes and other schema types survive (HITL-6).
+    return json.dumps(value, default=to_jsonable_python)
+
+
+@dataclass
+class _Run:
+    """The state of one run, filled in as agents finish."""
+
+    task: str
+    run_id: str
+    session_id: str
+    levels: list[list[_PipelineNode]]
+    wall_start: float
+    results: dict[str, AgentResult] = field(default_factory=dict)
+    context: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class _PausedRun:
+    """What resume() loads: the run so far, the pauses still open, and call claims."""
+
+    state: dict[str, Any]
+    pauses: list[dict[str, Any]]
+    claims: dict[str, dict[str, str]] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class _Decision:
+    session_id: str
+    feedback: str
+    approved: bool
+    on_in_doubt: InDoubt
+
+
+def _without_repeated_payload(task_prompt: str, context_data: dict[str, Any]) -> dict[str, Any]:
+    """Context to append to the prompt, minus a payload the prompt already carries.
+
+    A trigger puts the raw payload in the prompt and again, raw and parsed, in its context;
+    sending all three costs three times the tokens (MQTT-3).
+    """
+    raw = context_data.get("payload_raw")
+    if isinstance(raw, str) and raw in task_prompt:
+        return {k: v for k, v in context_data.items() if k not in ("payload_raw", "payload")}
+    return context_data
 
 
 def _discarded_state() -> tuple[float, int]:
@@ -114,37 +180,6 @@ class _PipelineNode:
         self.condition = condition
 
 
-@dataclass
-class _Run:
-    """The state of one run, filled in as agents finish."""
-
-    task: str
-    run_id: str
-    session_id: str
-    levels: list[list[_PipelineNode]]
-    wall_start: float
-    results: dict[str, AgentResult] = field(default_factory=dict)
-    context: dict[str, Any] = field(default_factory=dict)
-
-
-@dataclass(frozen=True)
-class _Decision:
-    """What the human said about a paused tool call."""
-
-    approved: bool
-    feedback: str
-
-
-def _settled_before_pause(
-    state: dict[str, Any], levels: list[list[_PipelineNode]]
-) -> set[str]:
-    """Agents a saved run is done with. State saved before 0.8 recorded only a level."""
-    if "settled" in state:
-        return set(state["settled"])
-    done = levels[: state["current_level"] + 1]
-    return {n.agent.name for level in done for n in level} - {state["paused_agent_name"]}
-
-
 class Pipeline:
     """Multi-agent pipeline with parallel DAG execution.
 
@@ -153,19 +188,21 @@ class Pipeline:
     Args:
         llm: The LLM provider for all agents.
         retry_failed_agents: How many times to retry a failed agent (default 0).
-        budget_usd: Optional hard cost ceiling for a single run. Every LLM call
-            reserves its worst case first; one that does not fit raises
-            BudgetExceededError instead of being sent.
+        budget_usd: Optional hard cost ceiling for a single run. Each LLM call
+            reserves its worst case first; a call that cannot fit raises
+            BudgetExceededError. The model must have a price (see ADR 0005).
+        effect_ledger: Where ``@tool(effect="write")`` calls are recorded so a
+            retry or ``resume()`` never repeats one. Default: a new in-memory
+            ledger per run, which covers retries in this process. Pass a durable
+            one (``agentflow.effects.SqliteLedger``) to cover ``resume()`` in a new
+            process. See ADR 0004.
         max_concurrency: Maximum agents in flight at once, across the whole
             run. Without it a level of 40 agents opens 40 concurrent LLM
             calls. ``None`` (default) means the level width is the only limit.
-        effect_ledger: Where side-effecting tool calls (``@tool(side_effect=True)``)
-            are recorded so retries and ``resume()`` never repeat them. See
-            ``agentflow.effects``. ``None`` (default) keeps 0.7.1 behaviour.
         schedule: ``"level"`` (default) starts a level once the previous one is done.
             ``"eager"`` starts each agent as soon as its own dependencies are done,
             which is faster when branches take uneven time. Eager conditions see only
-            the agent's declared dependencies. See ADR 0005.
+            the agent's declared dependencies. See ADR 0007.
 
     Usage:
         pipe = Pipeline(llm=llm)
@@ -191,13 +228,19 @@ class Pipeline:
         if schedule not in ("level", "eager"):
             raise PipelineError(f"schedule must be 'level' or 'eager', got {schedule!r}")
         self._schedule = schedule
-        self._resuming: set[str] = set()
         if max_concurrency is not None and max_concurrency < 1:
             raise PipelineError(
                 f"max_concurrency must be at least 1, got {max_concurrency}"
             )
         self._max_concurrency = max_concurrency
         self._effect_ledger = effect_ledger
+        self._warned_volatile_effects = False
+        self._resuming: set[str] = set()
+        if approval_policy is not None and memory is None:
+            _logger.warning(
+                "Pipeline has an approval_policy but no memory backend: a run that pauses "
+                "for approval can never be resumed (pause_info['resumable'] is False)."
+            )
         self._llm = llm
         self._retry_failed_agents = retry_failed_agents
         self._hooks = hooks
@@ -348,16 +391,47 @@ class Pipeline:
         return "\n".join(lines)
 
     def _new_scope(self, run_id: str, spent: float = 0.0) -> RunScope:
-        """A run scope with this pipeline's budget. Refuses a budget that cannot be measured."""
+        """A run scope with this pipeline's budget and effect ledger.
+
+        Refuses a budget that cannot be measured.
+        """
+        self._warn_if_effects_are_volatile()
+        ledger = self._effect_ledger if self._effect_ledger is not None else InMemoryLedger()
+        hooks = self._hooks
+        on_tool_error = (
+            (lambda agent, tool, error: safe_invoke(hooks, "on_tool_error", agent, tool, error))
+            if hooks is not None else None
+        )
         if self._budget_usd is None:
-            return RunScope(run_id, approval_policy=self._approval_policy)
-        # A duck-typed LLM without a model name reports its own cost; the per-level
-        # check still enforces the ceiling on what it reports.
+            return RunScope(run_id, effect_ledger=ledger, policy=self._approval_policy,
+                            on_tool_error=on_tool_error)
+        # A duck-typed LLM without a model id is checked per call instead, where it bills.
         model = getattr(self._llm, "model", None)
-        if model is not None and not is_priced(model):
+        if model and not is_priced(model):
             raise unpriced_budget_error(model)
-        return RunScope(run_id, budget=Budget(self._budget_usd, spent),
-                        approval_policy=self._approval_policy)
+        return RunScope(run_id, budget=Budget(self._budget_usd, spent), effect_ledger=ledger,
+                        policy=self._approval_policy, on_tool_error=on_tool_error)
+
+    def _warn_if_effects_are_volatile(self) -> None:
+        """A paused run can resume in another process; an in-memory ledger cannot follow it."""
+        if self._warned_volatile_effects or self._memory is None or self._effect_ledger is not None:
+            return
+        writes = [t.name for n in self._nodes for t in getattr(n.agent, "_tools", []) if t.effect == "write"]
+        if writes:
+            self._warned_volatile_effects = True
+            _logger.warning(
+                "Pipeline has a memory backend and write tools %s but no durable effect_ledger. "
+                "A resume() in a new process cannot tell which writes already ran. Pass "
+                "effect_ledger=agentflow.effects.SqliteLedger(path).",
+                writes,
+            )
+
+    def _effects_for(self, agent_name: str) -> EffectScope | None:
+        """A fresh effect scope for one attempt (one conversation) of *agent_name*."""
+        scope = current_scope()
+        if scope is None or scope.effect_ledger is None:
+            return None
+        return EffectScope(scope.effect_ledger, scope.run_id, agent_name)
 
     async def _execute_node(
         self,
@@ -373,8 +447,9 @@ class Pipeline:
 
         for attempt in range(attempts):
             spend = Spend()
+            effects = self._effects_for(agent.name)
             try:
-                with tracking(spend), using_effects(self._effects_for(agent.name)):
+                with tracking(spend), using_effects(effects):
                     result = await self._attempt(node, task, context, session_id)
                 result.level = level_index
                 return result
@@ -389,6 +464,14 @@ class Pipeline:
                 stop = _budget_stop()
                 if stop is not None:
                     raise stop from exc  # retrying cannot make a full budget fit
+                if attempts > 1 and effects is not None and effects.ran_unclassified:
+                    tools = sorted(effects.ran_unclassified)
+                    raise AgentError(
+                        agent.name,
+                        f"not retried: it ran {tools}, which declare no effect, so a retry could "
+                        "repeat them. Mark each tool effect=\"read\" (safe to repeat) or "
+                        "effect=\"write\" (recorded, never repeated) to allow retries.",
+                    ) from exc
                 if attempt < attempts - 1:
                     await asyncio.sleep(2 ** attempt)
                     continue
@@ -399,13 +482,6 @@ class Pipeline:
 
         # unreachable, but makes type-checkers happy
         raise AgentError(agent.name, "all retry attempts exhausted")
-
-    def _effects_for(self, agent_name: str) -> EffectScope | None:
-        """The effect scope for *agent_name* in the current run, if a ledger is set."""
-        scope = current_scope()
-        if self._effect_ledger is None or scope is None:
-            return None
-        return EffectScope(self._effect_ledger, scope.run_id, agent_name)
 
     async def _attempt(
         self, node: _PipelineNode, task: str, context: dict[str, Any], session_id: str
@@ -432,27 +508,85 @@ class Pipeline:
             raise AgentTimeoutError(agent.name, node.timeout) from None
 
     async def _persist_pause_state(
-        self, run: _Run, pauses: list[dict[str, Any]], settled: Collection[str]
+        self, run: _Run, pauses: list[PauseExecution], settled: Collection[str]
     ) -> None:
-        """Save what :meth:`resume` needs: the first pause, those queued behind it, and progress."""
+        """Save every open pause and the progress :meth:`resume` continues from."""
         if self._memory is None:
             return
-        first, *queued = pauses
-        pipeline_state = json.dumps(
-            {
-                "task": run.task,
-                "run_id": run.run_id,
-                "session_id": run.session_id,
-                "results": {k: v.model_dump() for k, v in run.results.items()},
-                "context": run.context,
-                "settled": sorted(settled),
-                "paused_agent_name": first["agent_name"],
-                "queued_pauses": queued,
-                "discarded_spend": _discarded_state(),
-            }
+        scope = current_scope()
+        state = {
+            "task": run.task,
+            "run_id": run.run_id,
+            "session_id": run.session_id,
+            "settled": sorted(settled),
+            "discarded_spend": _discarded_state(),
+            "tool_errors": list(scope.tool_errors) if scope is not None else [],
+        }
+        await self._save_paused(
+            run.session_id, _PausedRun(state, [p.as_dict() for p in pauses]), run.results, run.context
         )
-        await self._memory.save_context(run.session_id, "__hitl_pipeline", pipeline_state)
-        await self._memory.save_context(run.session_id, "__hitl_agent", json.dumps(first))
+
+    async def _save_paused(
+        self, session_id: str, paused: _PausedRun, results: dict[str, AgentResult], context: dict[str, Any]
+    ) -> None:
+        assert self._memory is not None
+        paused.state["results"] = {k: v.model_dump(mode="json") for k, v in results.items()}
+        paused.state["context"] = context
+        namespace = hitl_session(session_id)
+        await self._memory.save_context(namespace, "pipeline", _dumps(paused.state))
+        await self._memory.save_context(namespace, "pauses", _dumps(paused.pauses))
+        await self._memory.save_context(namespace, "claims", _dumps(paused.claims))
+
+    async def _load_paused(self, session_id: str) -> _PausedRun:
+        assert self._memory is not None
+        ctx = await self._memory.load_context(hitl_session(session_id))
+        if not ctx.get("pipeline") or not ctx.get("pauses"):
+            raise PipelineError(f"No paused state found for session '{session_id}'")
+
+        def load(value: Any) -> Any:
+            return json.loads(value) if isinstance(value, str) else value
+
+        state = load(ctx["pipeline"])
+        if "settled" not in state:
+            raise PipelineError(f"Session '{session_id}' was paused by an earlier version of agentflow")
+        return _PausedRun(state, load(ctx["pauses"]), load(ctx.get("claims") or "{}"))
+
+    async def _clear_paused(self, session_id: str) -> None:
+        assert self._memory is not None
+        for key in ("pipeline", "pauses", "claims"):
+            await self._memory.delete_key(hitl_session(session_id), key)
+
+    async def _claim_approved_call(
+        self, decision: _Decision, paused: _PausedRun
+    ) -> tuple[str | None, Any]:
+        """Run an approved call at most once across resumes (HITL-2, HITL-3).
+
+        Returns ``(prior_output, on_executed)``: a recorded or skipped result to reuse
+        instead of running the call, or a callback that records the result once it ran.
+        """
+        if not decision.approved:
+            return None, None
+        pause = paused.pauses[0]
+        call_id = pause["tool_call_id"]
+        claim = paused.claims.get(call_id)
+        if claim is not None and claim["status"] == "done":
+            return claim["result"], None
+        if claim is not None and claim["status"] == "pending":
+            if decision.on_in_doubt == "raise":
+                raise EffectUncertainError(pause["agent_name"], pause["tool_name"], call_id)
+            if decision.on_in_doubt == "skip":
+                return "[IN DOUBT] this call may already have run; the operator chose to continue.", None
+        namespace = hitl_session(decision.session_id)
+        assert self._memory is not None
+        paused.claims[call_id] = {"status": "pending", "result": ""}
+        await self._memory.save_context(namespace, "claims", _dumps(paused.claims))
+
+        async def record(output: str) -> None:
+            assert self._memory is not None
+            paused.claims[call_id] = {"status": "done", "result": output}
+            await self._memory.save_context(namespace, "claims", _dumps(paused.claims))
+
+        return None, record
 
     def _check_budget(self, results: dict[str, AgentResult]) -> None:
         """Raise BudgetExceededError if accumulated cost passed ``budget_usd``."""
@@ -468,7 +602,9 @@ class Pipeline:
     def _build_result(self, run: _Run, pause: PauseExecution | None = None) -> PipelineResult:
         """The result so far (``paused`` when *pause* is given)."""
         total_tokens, total_cost = _run_totals(run.results)
+        scope = current_scope()
         return PipelineResult(
+            tool_errors=list(scope.tool_errors) if scope is not None else [],
             unpriced_models=_unpriced_models_used(run.results),
             output=_last_output_of(run.results),
             results=run.results,
@@ -486,6 +622,7 @@ class Pipeline:
                     "tool_name": pause.tool_name,
                     "tool_arguments": pause.tool_arguments,
                     "session_id": run.session_id,
+                    "resumable": self._memory is not None,
                 }
                 if pause is not None
                 else None
@@ -580,7 +717,13 @@ class Pipeline:
                 for task in sorted(batch, key=lambda t: rank[running[t]]):
                     name = running.pop(task)
                     error = (
-                        AgentError(name, "was cancelled") if task.cancelled() else task.exception()
+                        AgentError(  # not by us, that happens below: it cancelled itself (PIPE-1)
+                            name,
+                            "was cancelled from inside: a CancelledError escaped the agent "
+                            "(a library it calls cancelled its own task?)",
+                        )
+                        if task.cancelled()
+                        else task.exception()
                     )
                     if error is None:
                         self._record(name, task.result(), run, emitter)
@@ -612,7 +755,7 @@ class Pipeline:
         if not pauses:
             return None
         ordered = [pause for _, pause in sorted(pauses, key=lambda p: p[0])]
-        await self._persist_pause_state(run, [p.as_dict() for p in ordered], frontier.settled)
+        await self._persist_pause_state(run, ordered, frontier.settled)
         return ordered[0]
 
     def _report_start(
@@ -665,12 +808,17 @@ class Pipeline:
             result has ``status="paused"`` and ``pause_info`` containing the
             details needed to later call :meth:`resume`.
         """
-        wall_start = time.perf_counter()
-        run = self._new_run(task, new_run_id(), wall_start)
+        run = self._new_run(task, new_run_id(), time.perf_counter())
         with run_scope(self._new_scope(run.run_id)):
             if self._hooks is not None:
                 safe_invoke(self._hooks, "on_pipeline_start", task, run.run_id, len(self._nodes))
-            return self._finish(run, await self._drive_or_attach_partial(run))
+            try:
+                pause = await self._drive_or_attach_partial(run)
+            except BaseException as exc:
+                if self._hooks is not None:
+                    safe_invoke(self._hooks, "on_pipeline_error", exc, run.run_id)  # closes the span (HOOK-2)
+                raise
+            return self._finish(run, pause)
 
     def _new_run(self, task: str, run_id: str, wall_start: float) -> _Run:
         return _Run(
@@ -689,6 +837,8 @@ class Pipeline:
         emitter: EventEmitter | None = None,
     ) -> PauseExecution | None:
         try:
+            # A resumed agent's spend is checked like any level's (COST-5).
+            self._check_budget(run.results)
             return await self._drive(run, settled=settled, emitter=emitter)
         except BudgetExceededError as exc:
             # The completed agents have already been paid for; hand them back
@@ -705,7 +855,12 @@ class Pipeline:
         return result
 
     async def resume(
-        self, session_id: str, human_feedback: str, approved: bool
+        self,
+        session_id: str,
+        human_feedback: str,
+        approved: bool,
+        *,
+        on_in_doubt: InDoubt = "raise",
     ) -> PipelineResult:
         """Resume a pipeline paused by the HITL approval mechanism.
 
@@ -720,7 +875,13 @@ class Pipeline:
                             *approved* is ``False``, allowing the agent to
                             self-correct.
             approved: ``True`` to execute the pending tool call; ``False`` to
-                      reject it and feed *human_feedback* to the agent.
+                      reject it and feed *human_feedback* to the agent. A rejection
+                      also stops the rest of that reply's tool calls. Approving one
+                      call never approves the next: a later blocked call pauses again.
+            on_in_doubt: What to do when an earlier resume started this approved
+                      call and never recorded its result (a crash). ``"raise"``
+                      (default) raises :class:`EffectUncertainError`; ``"skip"``
+                      continues without running it; ``"retry"`` runs it again.
 
         Returns:
             A ``PipelineResult`` with ``status="completed"`` and all agent
@@ -734,110 +895,90 @@ class Pipeline:
         wall_start = time.perf_counter()
         if self._memory is None:
             raise PipelineError("Cannot resume without a memory backend configured")
+
+        if on_in_doubt not in ("raise", "retry", "skip"):
+            raise ValueError(f"on_in_doubt must be 'raise', 'retry' or 'skip', got {on_in_doubt!r}")
         if session_id in self._resuming:
-            # A double-clicked "Approve" must not run the approved tool twice.
-            raise PipelineError(f"Session '{session_id}' is already being resumed")
+            raise PipelineError(f"resume() is already running for session '{session_id}'")
         self._resuming.add(session_id)
         try:
-            return await self._load_and_resume(session_id, human_feedback, approved, wall_start)
+            paused = await self._load_paused(session_id)
+            state = paused.state
+            discarded = state.get("discarded_spend", (0.0, 0))
+            spent_before = discarded[0] + sum(r["cost"] for r in state["results"].values())
+            scope = self._new_scope(state["run_id"], spent=spent_before)
+            scope.discarded.add(*discarded)
+            scope.tool_errors.extend(state.get("tool_errors", []))
+            with run_scope(scope):
+                return await self._resume(
+                    _Decision(session_id, human_feedback, approved, on_in_doubt), paused, wall_start
+                )
         finally:
             self._resuming.discard(session_id)
 
-    async def _load_and_resume(
-        self, session_id: str, human_feedback: str, approved: bool, wall_start: float
-    ) -> PipelineResult:
+    async def _resume(self, decision: _Decision, paused: _PausedRun, wall_start: float) -> PipelineResult:
         assert self._memory is not None  # checked by resume()
-        ctx = await self._memory.load_context(session_id)
-        pipeline_raw = ctx.get("__hitl_pipeline")
-        agent_raw = ctx.get("__hitl_agent")
-
-        if not pipeline_raw or not agent_raw:
-            raise PipelineError(
-                f"No paused state found for session '{session_id}'"
-            )
-
-        pipeline_state: dict[str, Any] = (
-            json.loads(pipeline_raw) if isinstance(pipeline_raw, str) else pipeline_raw
-        )
-        pause_data: dict[str, Any] = (
-            json.loads(agent_raw) if isinstance(agent_raw, str) else agent_raw
-        )
-
-        run = self._new_run(pipeline_state["task"], pipeline_state["run_id"], wall_start)
-        run.session_id = session_id
-        run.context = pipeline_state["context"]
-        run.results = {n: AgentResult(**r) for n, r in pipeline_state["results"].items()}
-        queued: list[dict[str, Any]] = pipeline_state.get("queued_pauses", [])
-
-        discarded = pipeline_state.get("discarded_spend", (0.0, 0))
-        spent_before = (
-            discarded[0]
-            + sum(r.cost for r in run.results.values())
-            + sum(p["total_cost"] for p in (pause_data, *queued))
-        )
-        scope = self._new_scope(run.run_id, spent=spent_before)
-        scope.discarded.add(*discarded)
-        settled = _settled_before_pause(pipeline_state, run.levels)
-        with run_scope(scope):
-            decision = _Decision(approved, human_feedback)
-            return await self._resume(run, decision, [pause_data, *queued], settled)
-
-    async def _resume(
-        self,
-        run: _Run,
-        decision: _Decision,
-        pauses: list[dict[str, Any]],
-        settled: set[str],
-    ) -> PipelineResult:
-        assert self._memory is not None  # checked by resume()
-        pause_data, *queued = pauses
+        state = paused.state
+        run = self._new_run(state["task"], state["run_id"], wall_start)
+        run.session_id = decision.session_id
+        run.context = state["context"]
+        run.results = {name: AgentResult(**data) for name, data in state["results"].items()}
+        pause_data = paused.pauses[0]
         paused_name: str = pause_data["agent_name"]
 
         # Locate the paused agent in the pipeline.
-        node = next((n for n in self._nodes if n.agent.name == paused_name), None)
-        if node is None or not hasattr(node.agent, "resume_execution"):
+        agent: AgentSpec | None = None
+        for node in self._nodes:
+            if node.agent.name == paused_name and hasattr(node.agent, "resume_execution"):
+                agent = node.agent  # type: ignore[assignment]
+                break
+
+        if agent is None:
             raise PipelineError(
                 f"Paused agent '{paused_name}' not found in pipeline or "
                 "does not support resume_execution"
             )
 
+        prior_output, on_executed = await self._claim_approved_call(decision, paused)
         # Resume the agent with run-scoped state — never mutate the shared
         # instance (concurrent pipeline runs may share it).
         spend = Spend()
         try:
             with tracking(spend), using_effects(self._effects_for(paused_name)):
-                result = await node.agent.resume_execution(
+                agent_result = await agent.resume_execution(
                     pause_data,
                     self._llm,
                     decision.approved,
                     decision.feedback,
                     session_id=run.session_id,
                     approval_policy=self._approval_policy,
+                    prior_output=prior_output,
+                    on_executed=on_executed,
                 )
         except PauseExecution as again:
-            # The same agent needs another decision. Persisting replaces the old state, so
-            # the call just approved can never be approved a second time.
-            await self._persist_pause_state(run, [again.as_dict(), *queued], settled)
-            return self._finish(run, again)
-        except BaseException as error:
+            # The same agent needs another approval: the next blocked call of the
+            # batch, or a later call. Its earlier calls are already recorded.
+            paused.pauses[0] = again.as_dict()
+            await self._save_paused(run.session_id, paused, run.results, run.context)
+            return self._build_result(run, again)
+        except BaseException:
             _discard(spend)
-            self._report_error(paused_name, error, None)
             raise
-
-        result.level = next(
-            i for i, level in enumerate(run.levels) if node in level
+        agent_result.level = next(
+            i for i, level in enumerate(run.levels) if any(n.agent is agent for n in level)
         )
-        self._record(paused_name, result, run)
-        settled.add(paused_name)
-        if queued:
-            # Other agents paused alongside this one; each needs its own decision.
-            await self._persist_pause_state(run, queued, settled)
-            return self._finish(run, PauseExecution.from_dict(queued[0]))
+        self._record(paused_name, agent_result, run)
+        state["settled"].append(paused_name)
 
-        pause = await self._drive_or_attach_partial(run, settled=settled)
+        # Agents that paused alongside this one are resolved before the run goes on (HITL-4).
+        if len(paused.pauses) > 1:
+            paused.pauses = paused.pauses[1:]
+            await self._save_paused(run.session_id, paused, run.results, run.context)
+            return self._build_result(run, PauseExecution.from_dict(paused.pauses[0]))
+
+        pause = await self._drive_or_attach_partial(run, settled=state["settled"])
         if pause is None:
-            await self._memory.delete_key(run.session_id, "__hitl_pipeline")
-            await self._memory.delete_key(run.session_id, "__hitl_agent")
+            await self._clear_paused(run.session_id)
         return self._finish(run, pause)
 
     async def stream(self, task: str) -> AsyncGenerator[Event, None]:
@@ -851,10 +992,15 @@ class Pipeline:
         run = self._new_run(task, new_run_id(), time.perf_counter())
 
         async def _run() -> None:
+            with run_scope(self._new_scope(run.run_id)):
+                await _run_scoped()
+
+        async def _run_scoped() -> None:
+            if self._hooks is not None:
+                safe_invoke(self._hooks, "on_pipeline_start", task, run.run_id, len(self._nodes))
             try:
-                with run_scope(self._new_scope(run.run_id)):
-                    pause = await self._drive_or_attach_partial(run, emitter=emitter)
-                    result = self._build_result(run, pause)
+                pause = await self._drive_or_attach_partial(run, emitter=emitter)
+                result = self._finish(run, pause)
                 if pause is not None:
                     emitter.emit(
                         "pipeline_paused",
@@ -872,20 +1018,25 @@ class Pipeline:
                     total_duration=result.total_duration,
                     wall_time=result.wall_time,
                     agents_completed=len(result.results),
-                    levels_executed=len(run.levels),
+                    levels_executed=result.levels_executed,
                     unpriced_models=result.unpriced_models,
                 )
-            except BudgetExceededError as e:
-                partial = e.partial_result
-                emitter.emit(
-                    "pipeline_error",
-                    error=str(e),
-                    budget_usd=e.budget_usd,
-                    spent_usd=e.spent_usd,
-                    partial_result=partial.model_dump() if partial is not None else None,
-                )
-            except Exception as e:
-                emitter.emit("pipeline_error", error=str(e))
+            except BaseException as e:
+                if self._hooks is not None:
+                    safe_invoke(self._hooks, "on_pipeline_error", e, run.run_id)
+                if isinstance(e, BudgetExceededError):
+                    partial = e.partial_result
+                    emitter.emit(
+                        "pipeline_error",
+                        error=str(e),
+                        budget_usd=e.budget_usd,
+                        spent_usd=e.spent_usd,
+                        partial_result=partial.model_dump() if partial is not None else None,
+                    )
+                elif isinstance(e, Exception):
+                    emitter.emit("pipeline_error", error=str(e))
+                else:
+                    raise  # a cancel is not swallowed; the finally still ends the stream
             finally:
                 emitter.done()
 
@@ -908,34 +1059,43 @@ class Pipeline:
         max_concurrent: int = 5,
         on_result: Callable[[PipelineResult], Any] | None = None,
         on_error: Callable[[Exception, str], Any] | None = None,
+        *,
+        max_pending: int | None = 100,
+        overflow: Literal["wait", "drop_oldest"] = "wait",
+        max_age_s: float | None = None,
     ) -> None:
         """Run the pipeline as a daemon consuming a continuous trigger stream.
 
         Continuously consumes ``(task_prompt, context_data)`` tuples from
-        *trigger* and dispatches independent :meth:`run` invocations in the
-        background via ``asyncio.create_task``.  The method runs forever
-        until the trigger stream is exhausted or a ``CancelledError`` is
-        received.
+        *trigger* and runs each through :meth:`run`, at most *max_concurrent* at
+        a time. The method runs until the trigger stream is exhausted or a
+        ``CancelledError`` is received.
 
-        A semaphore-based backpressure mechanism caps the number of
-        concurrently executing pipeline runs to *max_concurrent*, preventing
-        a spike of incoming messages from overwhelming the host.
+        Readings wait in a queue of at most *max_pending*. By default a full
+        queue makes the trigger wait, so no data is lost and the backlog cannot
+        grow without bound. For telemetry, where a late reading is worth less
+        than a fresh one, ``overflow="drop_oldest"`` discards the oldest waiting
+        reading instead, and *max_age_s* discards any reading that has waited
+        longer than that before a run could start. Each discard is logged.
 
-        When a trigger yields a non-empty ``context_data`` dict, it is
-        appended to the task prompt as a JSON block so the payload reaches
-        the agents.
+        When a trigger yields a non-empty ``context_data`` dict, it is appended
+        to the task prompt as a JSON block so the payload reaches the agents. A
+        payload already present in the prompt is not repeated there.
 
         Args:
             trigger: A :class:`~agentflow.triggers.BaseTrigger` that yields
                      ``(task_prompt, context_data)`` tuples.
-            max_concurrent: Maximum number of pipeline runs allowed to execute
-                            in parallel (default 5).
+            max_concurrent: Maximum number of pipeline runs in parallel (default 5).
             on_result: Optional async/sync callback invoked with each
                        completed :class:`PipelineResult`.
             on_error: Optional async/sync callback invoked with
                       ``(exception, task_prompt)`` when a single pipeline
                       run fails.  If not provided errors are logged and
                       swallowed so the daemon keeps running.
+            max_pending: Most readings allowed to wait for a free run
+                         (default 100). ``None`` means unbounded.
+            overflow: ``"wait"`` (default) or ``"drop_oldest"``.
+            max_age_s: Drop a reading that waited longer than this many seconds.
 
         Example::
 
@@ -944,17 +1104,23 @@ class Pipeline:
             await pipe.serve(
                 MQTTTrigger(broker="localhost", topic="sensors/#"),
                 max_concurrent=3,
+                overflow="drop_oldest",
+                max_age_s=30,
                 on_result=lambda r: print(f"Done: {r.run_id}"),
             )
         """
-        sem = asyncio.Semaphore(max_concurrent)
+        if max_concurrent < 1:
+            raise PipelineError(f"max_concurrent must be at least 1, got {max_concurrent}")
+        if max_pending is not None and max_pending < 1:
+            raise PipelineError(f"max_pending must be at least 1 or None, got {max_pending}")
+        if overflow not in ("wait", "drop_oldest"):
+            raise PipelineError(f"overflow must be 'wait' or 'drop_oldest', got {overflow!r}")
 
         async def _run_one(task_prompt: str, context_data: dict[str, Any]) -> None:
             # Trigger payloads travel with the task — otherwise they'd be lost.
-            if context_data:
-                task_prompt = (
-                    f"{task_prompt}\n\nContext data (JSON):\n{json.dumps(context_data)}"
-                )
+            extra = _without_repeated_payload(task_prompt, context_data)
+            if extra:
+                task_prompt = f"{task_prompt}\n\nContext data (JSON):\n{json.dumps(extra)}"
             try:
                 result = await self.run(task_prompt)
                 if on_result is not None:
@@ -973,23 +1139,48 @@ class Pipeline:
                         exc,
                     )
 
-        tasks: set[asyncio.Task[None]] = set()
+        queue: asyncio.Queue[tuple[float, str, dict[str, Any]] | None] = asyncio.Queue(max_pending or 0)
 
-        def _run_done(task: asyncio.Task[None]) -> None:
-            tasks.discard(task)
-            sem.release()
+        async def _worker() -> None:
+            while True:
+                item = await queue.get()
+                try:
+                    if item is None:
+                        return
+                    queued_at, task_prompt, context_data = item
+                    waited = time.monotonic() - queued_at
+                    if max_age_s is not None and waited > max_age_s:
+                        _logger.warning(
+                            "serve() dropped a reading that waited %.1fs (max_age_s=%s): %r",
+                            waited, max_age_s, task_prompt[:100],
+                        )
+                        continue
+                    await _run_one(task_prompt, context_data)
+                finally:
+                    queue.task_done()
 
+        workers = [asyncio.create_task(_worker()) for _ in range(max_concurrent)]
         try:
             async for task_prompt, context_data in trigger.listen():
-                # Taken before the task exists, so the trigger is not read while full.
-                await sem.acquire()
-                task = asyncio.create_task(_run_one(task_prompt, context_data))
-                tasks.add(task)
-                task.add_done_callback(_run_done)
+                if overflow == "drop_oldest" and queue.full():
+                    with contextlib.suppress(asyncio.QueueEmpty):
+                        dropped = queue.get_nowait()
+                        queue.task_done()
+                        if dropped is not None:
+                            _logger.warning(
+                                "serve() dropped the oldest waiting reading (max_pending=%s): %r",
+                                max_pending, dropped[1][:100],
+                            )
+                await queue.put((time.monotonic(), task_prompt, context_data))
+            for _ in workers:  # the stream ended: let every waiting reading finish
+                await queue.put(None)
+            await asyncio.gather(*workers)
         except asyncio.CancelledError:
-            if tasks:
-                await asyncio.gather(*tasks, return_exceptions=True)
+            # Runs already started are allowed to finish; readings still waiting are not started.
+            while not queue.empty():
+                queue.get_nowait()
+                queue.task_done()
+            for _ in workers:
+                queue.put_nowait(None)
+            await asyncio.gather(*workers, return_exceptions=True)
             raise
-
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)

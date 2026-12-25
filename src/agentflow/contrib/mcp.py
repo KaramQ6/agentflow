@@ -27,7 +27,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from ..exceptions import ToolError
-from ..tools import Tool
+from ..tools import Effect, InvalidArguments, Tool
 
 __all__ = ["mcp_tools"]
 
@@ -35,11 +35,12 @@ __all__ = ["mcp_tools"]
 class _MCPTool(Tool):
     """A tool whose schema and implementation live on an MCP server."""
 
-    def __init__(self, client: Any, spec: Any, name: str, side_effect: bool):
+    def __init__(self, client: Any, spec: Any, name: str, effect: Effect):
         self.name = name
         self.description = spec.description or ""
         self.parameters = spec.input_schema
-        self.side_effect = side_effect
+        self.effect = effect
+        self._is_async = True
         self._client = client
         self._remote_name = spec.name
 
@@ -49,9 +50,9 @@ class _MCPTool(Tool):
             try:
                 arguments = json.loads(arguments) if arguments.strip() else {}
             except json.JSONDecodeError as e:
-                raise ToolError(self.name, f"invalid JSON arguments: {e}") from e
+                raise InvalidArguments(self.name, f"invalid JSON arguments: {e}") from e
         if not isinstance(arguments, dict):
-            raise ToolError(self.name, "arguments must be a JSON object")
+            raise InvalidArguments(self.name, "arguments must be a JSON object")
         return arguments
 
     async def _invoke(self, kwargs: dict[str, Any]) -> str:
@@ -87,7 +88,7 @@ async def mcp_tools(
         include: Names of the tools to expose. ``None`` exposes all of them.
         prefix: Added to every name, to keep two servers' tools apart.
         read_only: Names of tools that change nothing. Every other tool is marked
-            ``side_effect=True``, because a server's own claim cannot be trusted.
+            ``effect="write"``, because a server's own claim cannot be trusted.
 
     Raises:
         ToolError: A name in *include* or *read_only* does not exist on the server.
@@ -114,6 +115,6 @@ async def mcp_tools(
             raise ToolError(", ".join(unknown), f"not offered by the MCP server; it has {sorted(specs)}")
         chosen = specs if include is None else include
         yield [
-            _MCPTool(client, specs[name], prefix + name, side_effect=name not in read_only)
+            _MCPTool(client, specs[name], prefix + name, effect="read" if name in read_only else "write")
             for name in chosen
         ]

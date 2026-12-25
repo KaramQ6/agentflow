@@ -33,7 +33,7 @@ llm = LLM(model="...", base_url="...", api_key="...")
 ## Temperature and output length
 
 agentflow sends `temperature` only if you set it, because many recent models reject it.
-`max_tokens` defaults to 4096. Reasoning models spend part of it on thinking, so raise it if
+`max_tokens` defaults to 4096; `None` leaves it out. Reasoning models spend part of it on thinking, so raise it if
 replies come back empty or cut off.
 
 Extra keywords go to the provider unchanged:
@@ -41,6 +41,17 @@ Extra keywords go to the provider unchanged:
 ```python
 await llm.generate(messages, reasoning_effort="low", seed=42)
 ```
+
+## Local models
+
+A local server cuts a request that is longer than its context, without saying so. Tell agentflow
+the size the server was started with, and agents drop their oldest turns to fit:
+
+```python
+llm = LLM(model="llama3.2", base_url="http://localhost:11434/v1", api_key="local", context_window=8192)
+```
+
+For Ollama this is `num_ctx`, which is 4096 by default on GPUs with less than 24 GiB.
 
 ## Your own client
 

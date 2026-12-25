@@ -76,7 +76,7 @@ def _calculate(expression: str) -> str:
     return str(int(result)) if result.is_integer() and abs(result) < 2**53 else str(result)
 
 
-calculator = Tool(_calculate, name="calculator")
+calculator = Tool(_calculate, name="calculator", effect="read")
 """Arithmetic on an allow-listed syntax tree. Never ``eval``."""
 
 
@@ -96,7 +96,7 @@ def _now(timezone_name: str = "UTC") -> str:
     return datetime.now(zone).isoformat(timespec="seconds")
 
 
-current_time = Tool(_now, name="current_time")
+current_time = Tool(_now, name="current_time", effect="read")
 
 
 # ── files ─────────────────────────────────────────────────────────────────────
@@ -131,7 +131,7 @@ def file_tools(
         entries = sorted(_inside(base, path).iterdir())
         return [e.relative_to(base).as_posix() + ("/" if e.is_dir() else "") for e in entries]
 
-    def write_file(path: str, content: str) -> str:
+    async def write_file(path: str, content: str) -> str:
         """Create or replace a UTF-8 text file. The path is relative to the working folder."""
         data = content.encode("utf-8")
         if len(data) > max_bytes:
@@ -141,9 +141,9 @@ def file_tools(
         target.write_bytes(data)
         return f"wrote {len(data)} bytes to {path}"
 
-    tools = [Tool(read_file), Tool(list_files)]
+    tools = [Tool(read_file, effect="read"), Tool(list_files, effect="read")]
     if write:
-        tools.append(Tool(write_file, side_effect=True))
+        tools.append(Tool(write_file, effect="write"))
     return tools
 
 
@@ -213,7 +213,7 @@ def http_get(
             return body.decode(_charset(kind), errors="replace")
         raise ValueError(f"more than {_MAX_REDIRECTS} redirects")
 
-    return Tool(get, name="http_get")
+    return Tool(get, name="http_get", effect="read")
 
 
 def _checked_url(url: str, allowed: Collection[str] | None) -> SplitResult:

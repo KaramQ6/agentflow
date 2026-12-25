@@ -23,7 +23,10 @@ With `approved=False` the tool is not called, and the model receives your messag
 - `allowed_tools=[...]` reverses the rule: everything else needs approval. A `custom_rule` can
   look at the arguments, for example to approve small amounts automatically.
 - Each guarded call needs its own decision. A run can pause again after you resume it, so check
-  `status` every time.
+  `status` every time. A rejection also drops the other calls of the same reply.
+- An approved call that started but left no result, after a crash for example, is not repeated:
+  `resume()` raises `EffectUncertainError`. Check what happened, then call it again with
+  `on_in_doubt="retry"` or `"skip"`.
 - Agents that run beside the paused one finish first, and their results are kept.
 - A tool that needs approval is refused inside a supervisor's workers, because a worker cannot
   pause the run. Give it to an agent in the pipeline.

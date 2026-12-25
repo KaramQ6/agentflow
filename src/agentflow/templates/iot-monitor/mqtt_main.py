@@ -10,7 +10,7 @@ from app import pipe
 from sensors import policy
 
 from agentflow import AgentFlowError
-from agentflow.triggers import MQTTDaemon, run
+from agentflow.triggers import MQTTDaemon, run_mqtt
 
 log = logging.getLogger("iot-monitor")
 
@@ -26,10 +26,10 @@ async def main(broker: str = "localhost", topic: str = "pumps/+/readings") -> No
             return
         log.warning("%s -> %s", prompt, result.output)
 
-    # Reconnects by itself, and stops reading while four runs are busy.
+    # Reconnects by itself. A pump that stays in alarm is triaged again every 30 seconds.
     await MQTTDaemon(broker, topic, policy, handle, max_concurrent=4).serve()
 
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
-    run(main(*sys.argv[1:]))  # not asyncio.run: MQTT needs a different event loop on Windows
+    run_mqtt(main(*sys.argv[1:]))  # not asyncio.run: MQTT needs a different event loop on Windows

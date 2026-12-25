@@ -16,9 +16,9 @@ async def test_replies_come_from_rules_then_the_script():
     assert (await ask("special")).content == "ruled"
     assert [(await ask("twice")).content for _ in range(2)] == ["one", "two"]
     assert (await ask("other")).content == "scripted"
-    with pytest.raises(AssertionError, match="ran out of replies"):
+    with pytest.raises(LLMError, match="ran out of replies"):
         await ask("twice")
-    with pytest.raises(AssertionError, match="no reply for request 5.*other"):
+    with pytest.raises(LLMError, match="no reply for request 5.*other"):
         await ask("other")
 
 

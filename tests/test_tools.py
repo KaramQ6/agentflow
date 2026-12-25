@@ -31,22 +31,6 @@ def test_tool_decorator_with_overrides():
     assert raw.description == "custom desc"
 
 
-def test_tools_are_read_only_unless_marked():
-    @tool
-    def read(x: int) -> int:
-        return x
-
-    assert read.side_effect is False, "default must stay read-only for 0.7.1 compatibility"
-
-
-def test_tool_decorator_marks_side_effect():
-    @tool(side_effect=True)
-    async def charge(customer: str, amount: int) -> str:
-        return "ok"
-
-    assert charge.side_effect is True, "side_effect=True was not stored on the Tool"
-
-
 def test_validate_coerces_arguments_without_running_the_function():
     calls = []
 

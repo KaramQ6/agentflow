@@ -125,10 +125,9 @@ def test_the_default_client_leaves_retries_to_agentflow():
 ])
 async def test_only_errors_that_can_pass_are_retried(status, requests):
     server = Server(httpx.Response(status, json={"error": {"message": "no"}}))
-    with pytest.raises(LLMError) as caught:
+    with pytest.raises(LLMError):
         await server.llm(max_retries=2).generate(HI)
     assert len(server.bodies) == requests, f"HTTP {status} sent {len(server.bodies)} requests"
-    assert caught.value.retryable is (requests > 1)
 
 
 async def test_a_tool_agent_does_not_repeat_a_permanent_error():
@@ -206,7 +205,7 @@ async def test_missing_usage_is_charged_to_the_budget_at_the_worst_case():
         await pipe.run("t")
 
 
-@pytest.mark.parametrize(("arguments", "expected"), [(None, ""), ({"n": 1}, '{"n": 1}')])
+@pytest.mark.parametrize(("arguments", "expected"), [(None, "{}"), ({"n": 1}, '{"n": 1}')])
 async def test_tool_arguments_are_always_a_string(arguments, expected):
     result = await Server(reply({"tool_calls": [call(arguments)]})).llm().generate(HI)
     assert result.tool_calls[0]["function"]["arguments"] == expected

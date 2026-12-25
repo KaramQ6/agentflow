@@ -62,7 +62,7 @@ async def test_files_are_read_and_listed(folder):
 
 async def test_writing_is_opt_in_and_marked_as_a_side_effect(folder):
     write = by_name(file_tools(folder, write=True))["write_file"]
-    assert write.side_effect is True
+    assert write.effect == "write"
     await write.acall({"path": "new/b.txt", "content": "hi"})
     assert (folder / "new" / "b.txt").read_text() == "hi"
 

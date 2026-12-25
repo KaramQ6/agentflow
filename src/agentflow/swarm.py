@@ -6,25 +6,42 @@ import asyncio
 import logging
 import time
 from collections.abc import Callable
-from typing import Any
+from typing import Any, TypeVar
 
 from ._scope import Spend, tracking
 from .agent import (
     DEFAULT_MAX_TOOL_ITERATIONS,
+    MESSAGES_MAX_LENGTH,
     AgentLike,
     BaseAgent,
+    _drop_oldest_turn,
     _truncate_output,
     assistant_turn,
-    await_all,
-    trim_messages,
 )
-from .effects import EffectUncertainError
-from .exceptions import AgentError
+from .exceptions import AgentError, EffectUncertainError
+from .hitl import PauseExecution
 from .llm import LLM
 from .tools import Tool
 from .types import AgentResult
 
 _log = logging.getLogger("agentflow.swarm")
+
+T = TypeVar("T")
+
+
+async def await_all(tasks: list[tuple[str, asyncio.Task[T]]]) -> dict[str, T]:
+    """Await keyed *tasks* that are already running; if one fails, cancel the rest.
+
+    Without the cancellation a timed-out supervisor would leave workers running,
+    still able to write, after its pipeline had already raised.
+    """
+    try:
+        return {key: await task for key, task in tasks}
+    except BaseException:
+        for _, task in tasks:
+            task.cancel()
+        await asyncio.gather(*(task for _, task in tasks), return_exceptions=True)
+        raise
 
 
 class _WorkerLedger:
@@ -145,7 +162,7 @@ class SupervisorAgent(BaseAgent):
                     },
                 )
 
-            messages.append(assistant_turn(response))
+            messages.append(assistant_turn(response, tool_calls))
 
             results_map: dict[str, tuple[str, str, str]] = {}
             coros: list[tuple[str, asyncio.Task[tuple[str, str, str]]]] = []
@@ -179,7 +196,8 @@ class SupervisorAgent(BaseAgent):
                     {"role": "tool", "tool_call_id": cid, "content": output}
                 )
 
-            trim_messages(messages)
+            while len(messages) > MESSAGES_MAX_LENGTH and _drop_oldest_turn(messages):
+                pass
 
         raise AgentError(
             self.name,
@@ -213,6 +231,15 @@ class SupervisorAgent(BaseAgent):
             try:
                 with tracking(spend):
                     result = await worker.execute(sub_task, {}, llm)
+            except PauseExecution as blocked:
+                ledger.tokens += spend.tokens
+                ledger.cost += spend.cost
+                # The run's policy reaches workers (HITL-9), but a worker inside a
+                # supervisor cannot pause the pipeline, so the call is refused.
+                return (
+                    f"[BLOCKED] worker '{worker_name}' tried '{blocked.tool_name}', which needs "
+                    "human approval; workers under a supervisor cannot ask for it. Not run."
+                )
             except EffectUncertainError:
                 raise  # no model may decide to try again
             except Exception as e:

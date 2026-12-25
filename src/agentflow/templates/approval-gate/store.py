@@ -13,9 +13,10 @@ class FileMemory(BaseMemory):
         folder.mkdir(parents=True, exist_ok=True)
 
     def _path(self, session_id: str) -> Path:
-        if not session_id.replace("-", "").isalnum():
+        name = session_id.replace("::", "--")  # a pause is saved under "<session>::agentflow-hitl"
+        if not name.replace("-", "").isalnum():
             raise ValueError(f"not a session id: {session_id!r}")
-        return self._folder / f"session-{session_id}.json"
+        return self._folder / f"session-{name}.json"
 
     def _write(self, session_id: str, data: dict[str, Any]) -> None:
         temporary = self._path(session_id).with_suffix(".tmp")

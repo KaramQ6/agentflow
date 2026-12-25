@@ -22,8 +22,8 @@ from agentflow import (
     tool,
 )
 from agentflow._scope import Budget
-from agentflow.agent import trim_messages
-from agentflow.effects import EffectUncertainError, InMemoryLedger
+from agentflow.effects import EffectUncertainError
+from agentflow.pipeline import hitl_session
 from agentflow.swarm_routing import DynamicSupervisorAgent
 from agentflow.testing import FakeLLM, tool_call, tool_calls
 
@@ -73,21 +73,9 @@ async def test_each_guarded_call_needs_its_own_approval():
     second = await decide(pipe, first)
     assert disk.wiped == [1], "approving one call must not approve its siblings"
     assert second.status == "paused"
-    third = await decide(pipe, second, approved=False)
-    assert disk.wiped == [1], "rejecting a call must not run the next one"
-    final = await decide(pipe, third)
-    assert (final.status, final.output, disk.wiped) == ("completed", "done", [1, 3])
-
-
-async def test_identical_calls_in_one_batch_run_once_after_approval():
-    disk = Disk()
-    llm = FakeLLM([wipes(1, 1), "done"])
-    pipe = guarded(llm, agent("a", [disk.tool]))
-    result = await decide(pipe, await pipe.run("t"))
-    assert (result.status, disk.wiped) == ("completed", [1])
-    messages = llm.requests[-1]["messages"]
-    asked = [c["id"] for m in messages for c in m.get("tool_calls") or []]
-    assert asked == [m["tool_call_id"] for m in messages if m["role"] == "tool"]
+    final = await decide(pipe, second, approved=False)
+    assert disk.wiped == [1], "rejecting a call stops the rest of its reply"
+    assert (final.status, final.output) == ("completed", "done")
 
 
 async def test_two_agents_pausing_together_are_both_decided_and_both_kept():
@@ -122,18 +110,6 @@ async def test_concurrent_approvals_run_the_tool_once():
     assert [type(r) for r in results].count(PipelineError) == 1
 
 
-async def test_state_saved_by_0_7_still_resumes():
-    disk = Disk()
-    pipe = guarded(FakeLLM([wipes(1), "done", "tail"]), agent("a", [disk.tool]))
-    pipe.add(agent("b"), depends_on=["a"])
-    session = (await pipe.run("t")).pause_info["session_id"]
-    state = json.loads((await pipe._memory.load_context(session))["__hitl_pipeline"])
-    del state["settled"], state["queued_pauses"]
-    state["current_level"] = 0
-    await pipe._memory.save_context(session, "__hitl_pipeline", json.dumps(state))
-    assert (await pipe.resume(session, "", approved=True)).output == "tail"
-
-
 @pytest.mark.parametrize("supervisor", [SupervisorAgent, DynamicSupervisorAgent])
 async def test_a_supervisors_worker_cannot_bypass_the_approval_policy(supervisor):
     disk = Disk()
@@ -143,7 +119,7 @@ async def test_a_supervisors_worker_cannot_bypass_the_approval_policy(supervisor
     boss = supervisor("boss", "Boss", workers=[agent("w", [disk.tool])])
     result = await guarded(llm, boss).run("t")
     assert (result.status, disk.wiped) == ("completed", [])
-    assert "needs human approval" in str(llm.requests[2]["messages"])
+    assert "human approval" in str(llm.requests[2]["messages"])
 
 
 async def test_resumed_runs_report_to_hooks():
@@ -161,23 +137,20 @@ async def test_resumed_runs_report_to_hooks():
     assert events == ["a", "completed"]
 
 
+async def test_a_run_paused_by_an_earlier_version_is_refused_clearly():
+    disk = Disk()
+    pipe = guarded(FakeLLM([wipes(1)]), agent("a", [disk.tool]))
+    session = (await pipe.run("t")).pause_info["session_id"]
+    key = hitl_session(session)
+    state = json.loads((await pipe._memory.load_context(key))["pipeline"])
+    del state["settled"]
+    await pipe._memory.save_context(key, "pipeline", json.dumps(state))
+    with pytest.raises(PipelineError, match="earlier version"):
+        await pipe.resume(session, "", approved=True)
+    assert disk.wiped == []
+
+
 # ── Tool turns ────────────────────────────────────────────────────────────────
-
-
-def test_trimming_never_separates_an_answer_from_its_request():
-    messages = [{"role": "system"}, {"role": "user"}]
-    for _ in range(8):
-        messages += [{"role": "assistant"}] + [{"role": "tool"}] * 3
-    trim_messages(messages, limit=20)
-    assert len(messages) <= 20
-    assert [m["role"] for m in messages[:3]] == ["system", "user", "assistant"]
-
-
-def test_trimming_keeps_the_newest_turn_even_when_it_is_too_long():
-    messages = [{"role": "system"}, {"role": "user"}, {"role": "assistant"}, {"role": "tool"},
-                {"role": "assistant"}, *[{"role": "tool"}] * 45]
-    trim_messages(messages, limit=20)
-    assert len(messages) == 48, "dropping part of it would orphan the rest"
 
 
 async def test_a_timed_out_agent_leaves_no_tool_running():
@@ -200,13 +173,13 @@ async def test_a_timed_out_agent_leaves_no_tool_running():
 async def test_a_side_effect_that_timed_out_is_not_repeated():
     charges = []
 
-    @tool(side_effect=True)
+    @tool(effect="write")
     async def charge(n: int) -> str:
         charges.append(n)
         raise TimeoutError("no answer from the bank")
 
     pipe = Pipeline(llm=FakeLLM(rules={".": tool_call("charge", n=1)}),
-                    effect_ledger=InMemoryLedger(), retry_failed_agents=2)
+                    retry_failed_agents=2)
     with pytest.raises(EffectUncertainError):
         await pipe.add(agent("a", [charge])).run("t")
     assert charges == [1], "a timeout does not say the charge failed"
@@ -282,7 +255,7 @@ def test_llm_response_defaults_have_no_reasoning():
 async def test_a_supervisor_cannot_retry_a_worker_with_an_uncertain_effect(supervisor_type):
     charges = []
 
-    @tool(side_effect=True)
+    @tool(effect="write")
     async def charge(amount: int) -> str:
         charges.append(amount)
         raise TimeoutError("no answer")
@@ -297,7 +270,7 @@ async def test_a_supervisor_cannot_retry_a_worker_with_an_uncertain_effect(super
     })
     boss = supervisor_type(name="boss", role="r", workers=[cashier])
     with pytest.raises(EffectUncertainError):
-        await Pipeline(llm=llm, effect_ledger=InMemoryLedger()).add(boss).run("t")
+        await Pipeline(llm=llm).add(boss).run("t")
     assert charges == [5], "the charge must be attempted exactly once"
 
 

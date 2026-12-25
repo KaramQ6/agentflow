@@ -9,7 +9,7 @@ import pytest
 
 from agentflow import Agent, Pipeline, ToolError
 from agentflow.contrib.mcp import mcp_tools
-from agentflow.effects import EffectScope, EffectUncertainError, InMemoryLedger, run_tool_once
+from agentflow.effects import EffectScope, EffectUncertainError, InMemoryLedger, run_tool
 from agentflow.testing import FakeLLM, tool_call
 
 
@@ -58,8 +58,8 @@ def sdk(monkeypatch):
 
 async def test_every_page_of_tools_is_offered_and_assumed_to_write():
     async with mcp_tools("https://x/mcp", read_only=["search"]) as tools:
-        assert [(t.name, t.side_effect) for t in tools] == [
-            ("search", False), ("delete", True), ("photo", True)]
+        assert [(t.name, t.effect) for t in tools] == [
+            ("search", "read"), ("delete", "write"), ("photo", "write")]
 
 
 async def test_an_agent_can_call_a_prefixed_tool():
@@ -104,4 +104,4 @@ async def test_a_write_whose_answer_was_lost_is_uncertain(monkeypatch):
     monkeypatch.setattr(FakeClient, "call_tool", lost)
     async with mcp_tools("https://x/mcp", include=["delete"]) as tools:
         with pytest.raises(EffectUncertainError):
-            await run_tool_once(tools[0], {}, EffectScope(InMemoryLedger(), "run", "a"))
+            await run_tool(tools[0], {}, EffectScope(InMemoryLedger(), "run", "a"))

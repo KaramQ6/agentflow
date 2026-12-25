@@ -36,21 +36,28 @@ pip install "agentflowkit[mqtt]"
 ```
 
 ```python
-from agentflow.triggers import MQTTDaemon, PydanticTriggerPolicy, run
+from agentflow.triggers import MQTTDaemon, PydanticTriggerPolicy, run_mqtt
 
 policy = PydanticTriggerPolicy(Reading, lambda r: r.temperature_c > 80, "Pump {pump} is hot")
 
 async def handle(prompt, payload, context):
     print((await pipe.run(prompt)).output)
 
-run(MQTTDaemon("localhost", "pumps/+/readings", policy, handle, max_concurrent=4).serve())
+run_mqtt(MQTTDaemon("localhost", "pumps/+/readings", policy, handle, max_concurrent=4).serve())
 ```
 
 The policy is plain code, so normal readings never reach a model. The daemon reconnects by
-itself, skips messages it cannot read, and stops reading while `max_concurrent` handlers are busy.
+itself and skips messages it cannot read. An alarm that lasts runs the handler once, then at most
+every `cooldown_s` (30) seconds. While `max_concurrent` handlers are busy a new alarm is skipped,
+and fires again on the next message.
 
-Start it with `agentflow.triggers.run`, not `asyncio.run`: on Windows the MQTT library needs a
+Start it with `run_mqtt`, not `asyncio.run`: on Windows the MQTT library needs a
 different event loop.
 
 For another source, write a `BaseTrigger` whose `listen()` yields `(task, context)` pairs, and pass
-it to `pipe.serve(trigger, max_concurrent=4)`.
+it to `pipe.serve(trigger, max_concurrent=4)`. Up to `max_pending` (100) tasks wait, and then the
+trigger does. When a fresh reading is worth more than a late one, drop the old ones instead:
+
+```python
+await pipe.serve(trigger, max_concurrent=2, overflow="drop_oldest", max_age_s=30)
+```

@@ -8,7 +8,7 @@ from agentflow import LLM, LLMResponse
 def test_llm_init_defaults():
     llm = LLM(api_key="test-key")
     assert llm.model == "gpt-4o-mini"
-    assert llm.temperature is None, "several current models reject any explicit temperature"
+    assert llm.temperature is None, "reasoning models reject any temperature"
     assert llm.max_tokens == 4096
     assert llm.max_retries == 2
 

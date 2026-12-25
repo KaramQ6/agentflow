@@ -9,7 +9,7 @@ STATE = Path(__file__).with_name(".state")
 ORDERS = {"A-100": {"customer": "Lina", "paid": 80.0, "status": "arrived damaged"}}
 
 
-@tool
+@tool(effect="read")
 def find_order(order_id: str) -> dict:
     """Look up an order."""
     if order_id not in ORDERS:
@@ -17,8 +17,8 @@ def find_order(order_id: str) -> dict:
     return ORDERS[order_id]
 
 
-@tool(side_effect=True)
-def issue_refund(order_id: str, amount: float) -> str:
+@tool(effect="write")
+async def issue_refund(order_id: str, amount: float) -> str:
     """Pay money back to the customer."""
     if not 0 < amount <= ORDERS[order_id]["paid"]:
         raise ValueError("the refund must be positive and no more than was paid")
