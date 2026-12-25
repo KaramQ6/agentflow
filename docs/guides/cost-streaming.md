@@ -44,11 +44,10 @@ register_price("my-finetuned-model", prompt_per_1m=0.50, completion_per_1m=1.50)
 
 ## Budgets
 
-`budget_usd` is a hard ceiling on a single run. Every LLM call reserves its worst-case
-cost (estimated prompt plus `max_tokens`) before it is sent and settles to the billed
-amount after, so parallel agents and tool loops cannot run past it.
-The error carries the work that already completed, so tripping the ceiling does
-not throw away what you paid for:
+`budget_usd` is a hard ceiling on a single run. Before each LLM call agentflow reserves the most
+that call could cost: the whole prompt plus `max_tokens` of output. If that does not fit beside
+what is spent and what other running calls have reserved, the call is not sent. The error carries
+the work that already completed, so you keep what you paid for:
 
 ```python
 from agentflow import BudgetExceededError
@@ -64,14 +63,16 @@ for name, agent_result in result.results.items():
     print(name, agent_result.cost)
 ```
 
-A reservation that does not fit waits for in-flight calls to settle, then the run
-stops. The stop is final for the run: agents that catch the error cannot keep
-spending, and the pipeline does not retry them. The total includes attempts whose
-result was discarded, such as a failed attempt that was retried.
+- The run usually stops a little under the ceiling, because it reserves the worst case. A lower
+  `max_tokens` lets it get closer.
+- The model needs a price, or the run is refused. For a local model,
+  `register_price("llama3.2", 0, 0)`.
+- The limit is as good as the price. Charges the table does not know, such as higher rates for
+  long prompts, are listed under [Prices](../providers.md#prices).
+- A reply that reports no usage is charged at the full reserved amount.
+- The stop is final for the run: an agent that catches the error cannot keep spending. The
+  total includes attempts whose result was discarded, such as a failed attempt.
 
-A budget needs a price for the model. A model without one raises `PipelineError`
-before the first call. For a local model, declare it free:
-`register_price("llama3.2", prompt_per_1m=0, completion_per_1m=0)`.
 See [ADR 0005](../adr/0005-hard-budget-by-reservation.md).
 
 ## Token streaming

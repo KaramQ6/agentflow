@@ -9,16 +9,55 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+
+- **`agentflowkit` command**: `new`, `templates`, `run`, `explain`, `doctor`. Standard library
+  only. `run` has separate exit codes for failure, a pause and a budget stop.
+- **Six project templates**: `quickstart`, `tool-agent`, `research-brief`, `approval-gate`,
+  `doc-extract`, `iot-monitor`. Each has a demo and tests that run offline.
+- **`agentflow.testing.FakeLLM`** (opt-in): replies chosen by what the request says, for agents
+  that run in parallel. `ScriptedLLM` stays for one agent at a time.
+- **`agentflow.toolkit`** (opt-in): `calculator`, `current_time`, `http_get`, `file_tools`.
+- **`agentflow.contrib.mcp.mcp_tools`** (opt-in, `mcp` extra): tools from MCP servers.
+- **`Pipeline(schedule="eager")`** starts each agent when its own dependencies are done (ADR 0007).
+- `LLM(client=...)` accepts a ready OpenAI client, for Azure, proxies and custom headers.
+- `LLMResponse.reasoning_content`.
+- `pipeline_complete` events carry the full `output`. `pipeline_error` after a budget stop
+  carries `budget_usd`, `spent_usd` and `partial_result`.
+- Prices for current OpenAI, Anthropic, Gemini, Groq and DeepSeek models.
+- `benchmarks/overhead.py` and `scripts/check_wheel.py`.
+
+### Changed
+
+- **`LLM` sends `temperature` only when it is set.** The default was 0.7, which reasoning models
+  refuse. Pass `temperature=0.7` to keep it.
+- OpenAI, Azure and Anthropic get the output limit as `max_completion_tokens`.
+- **Dependency bounds** are `openai>=1.55.3,<4` and `pydantic>=2.0.0,<3`. Older `openai` versions
+  pass `proxies` to httpx, which httpx 0.28 removed, so `LLM()` failed on construction.
+- **CI tests the lowest versions.** The `test-lowest` job runs the suite on Python 3.10 with
+  `openai==1.55.3` and `pydantic==2.0`, next to the matrix that resolves the newest.
+- `import agentflow` loads the OpenAI SDK only when an `LLM` is created.
+- `agent_complete` is streamed when an agent finishes, not when its level does.
+- A resumed run reports its agents and its end to hooks.
+- A run paused by an earlier version cannot be resumed.
+
 ### Fixed
 
-- **Dependency bounds.** `openai>=1.0.0` allowed versions that cannot start: openai below 1.55.3
-  passes `proxies` to httpx, which httpx 0.28 removed, so `LLM()` raised on construction. The bound
-  is now `openai>=1.55.3,<4` and `pydantic>=2.0.0,<3`. openai 3.x replaced httpx with httpx2;
-  agentflow does not import either, and the newest release tested is openai 3.50.0.
-- **CI tests the lowest versions.** A new `test-lowest` job runs the suite on Python 3.10 with
-  `openai==1.55.3` and `pydantic==2.0`, next to the matrix that resolves the newest.
-
----
+- **A write tool that raises `TimeoutError` is uncertain, not failed**, so a retry does not
+  repeat it. A supervisor no longer hides `EffectUncertainError` from the run.
+- **A budget cannot be passed through a model alias.** A reply under an unknown model name is
+  billed at the requested model's price, and one without usage at its worst case. Token streaming
+  inside a run counts too.
+- A budget with fractional reservations could wait forever for calls that had already finished.
+- Identical cached requests in flight at the same time are sent once.
+- Reasoning text and provider fields on tool calls go back to the server, which DeepSeek and
+  Gemini require. Tool calls without an id, and null usage or model names, no longer break a run.
+- HTTP 408 and 409 are retried. A server cannot ask for a wait of more than 60 seconds, and a
+  call that waits to retry no longer holds a rate-limiter slot.
+- `RateLimiter` refuses limits below 1, which used to hang.
+- Memory keeps the validated reply, not one that the schema rejected.
+- Tools: a parameter without a type takes the type of its default, Pydantic results reach the
+  model as JSON, and a signature that a model cannot call is refused when the tool is defined.
 
 ## [0.8.0] - 2026-11-13
 

@@ -68,6 +68,27 @@ def test_recommended_provider_models_are_priced(model):
     assert estimate_cost(model, 1_000_000, 1_000_000) > 0
 
 
+@pytest.mark.parametrize(
+    ("model", "price"),
+    [
+        ("gpt-6-luna", (0.10, 0.50)),
+        ("claude-opus-5-6", (4.00, 20.00)),
+        ("claude-opus-4-8", (5.00, 25.00)),
+        ("claude-opus-4-20250514", (15.00, 75.00)),
+        ("claude-haiku-5-5", (0.10, 0.50)),
+        ("gemini-2.5-flash-lite", (0.10, 0.40)),
+        ("openai/gpt-oss-20b", (0.17, 0.36)),
+    ],
+)
+def test_neighbouring_models_keep_their_own_price(model, price):
+    assert get_price(model) == price
+
+
+@pytest.mark.parametrize("model", ["gpt-5.4-pro", "gpt-6.9-nova", "gemini-9-pro", "claude-haiku-9"])
+def test_an_unlisted_model_never_borrows_a_relatives_price(model):
+    assert get_price(model) is None, "a guessed price is worse than a visible gap"
+
+
 def test_is_priced_false_for_unknown_model():
     assert not is_priced("totally-unknown-model-xyz")
 

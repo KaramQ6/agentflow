@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import pytest
 
-from agentflow import AgentResult, Pipeline
+from agentflow import AgentResult, Pipeline, PipelineResult
 from agentflow.agent import BaseAgent
 from agentflow.exceptions import AgentError
 
@@ -181,8 +181,4 @@ def test_end_callbacks_ignore_agents_that_never_started():
 
     hooks.on_agent_end(AgentResult(agent="never-started", output=""))
     hooks.on_agent_error("never-started", RuntimeError("x"))
-    hooks.on_pipeline_end(
-        Pipeline(llm=MockLLM())._build_result(
-            last_output="", results={}, run_id="r", levels_executed=0, wall_start=0.0
-        )
-    )
+    hooks.on_pipeline_end(PipelineResult(output="", results={}, run_id="r"))

@@ -208,7 +208,7 @@ RESET = "\033[0m"
 
 
 def divider() -> None:
-    print(f"{DIM}{'─' * 60}{RESET}")
+    print(f"{DIM}{'-' * 60}{RESET}")
 
 
 # ─── Main ──────────────────────────────────────────────────────────────────────
@@ -230,7 +230,7 @@ async def main(task: str) -> None:
     pipe = build_pipeline(llm)
 
     print(f"\n{BOLD}C++ Build Pipeline{RESET}")
-    print(f"{DIM}Two-agent pipeline: Writer → Tester{RESET}")
+    print(f"{DIM}Two-agent pipeline: Writer -> Tester{RESET}")
     print(f"{DIM}Task: {task}{RESET}")
     divider()
 
@@ -239,22 +239,22 @@ async def main(task: str) -> None:
     # Writer output
     writer = result.get("cpp_writer")
     if writer:
-        print(f"\n{CYAN}▶ C++ WRITER{RESET}  {DIM}{writer.tokens_used} tokens · "
+        print(f"\n{CYAN}> C++ WRITER{RESET}  {DIM}{writer.tokens_used} tokens · "
               f"{writer.duration:.1f}s{RESET}")
         tool_trace = writer.metadata.get("tool_calls", [])
         for call in tool_trace:
-            print(f"  {YELLOW}⬢{RESET} {call['tool']}(...) "
+            print(f"  {YELLOW}*{RESET} {call['tool']}(...) "
                   f"{DIM}→ {str(call['result'])[:100]}{RESET}")
 
     # Tester output
     tester = result.get("cpp_tester")
     if tester:
-        print(f"\n{GREEN}▶ C++ TESTER{RESET}  {DIM}{tester.tokens_used} tokens · "
+        print(f"\n{GREEN}> C++ TESTER{RESET}  {DIM}{tester.tokens_used} tokens · "
               f"{tester.duration:.1f}s{RESET}")
         tool_trace = tester.metadata.get("tool_calls", [])
         for call in tool_trace:
             result_preview = str(call["result"])[:120]
-            print(f"  {YELLOW}⬢{RESET} {call['tool']}(...) "
+            print(f"  {YELLOW}*{RESET} {call['tool']}(...) "
                   f"{DIM}→ {result_preview.replace(chr(10), ' ')}{RESET}")
 
     divider()
